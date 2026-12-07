@@ -24,7 +24,8 @@ import {
   getDocumentosEmpresa, saveDocumentoEmpresa, updateDocumentoEmpresa, deleteDocumentoEmpresa,
   saveBdvMovements, getBdvMovements, validateBdvPayment, reconcileShiftPagoMovilDb,
   getPagoMovilConfigDb, savePagoMovilConfigDb,
-  unpackBultoToDetal, getCombos, saveCombo, deleteCombo, saveBultoVinculo, getInventoryAbcReport
+  unpackBultoToDetal, getCombos, saveCombo, deleteCombo, saveBultoVinculo, getInventoryAbcReport,
+  getDbResilienceStatus, forceReconnectPostgres, flushPendingTransactions
 } from './db-store.js';
 
 import { 
@@ -182,6 +183,12 @@ const PORT = process.env.PORT || 5000;
 // Global in-memory map tracking shift closure timestamps by user ID and username
 const userShiftClosureEvents = new Map();
 
+app.use((req, res, next) => {
+  if (req.headers['access-control-request-private-network']) {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
+  next();
+});
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
@@ -725,11 +732,37 @@ if (fs.existsSync(distPath)) {
 
 // Endpoints
 app.get('/api/status', (req, res) => {
+  const dbHealth = getDbResilienceStatus();
   res.json({
     status: 'ok',
     serverTime: new Date().toISOString(),
-    localIp: getLocalIpAddress()
+    localIp: getLocalIpAddress(),
+    ...dbHealth
   });
+});
+
+app.get('/api/system/db-health', (req, res) => {
+  res.json({
+    success: true,
+    serverTime: new Date().toISOString(),
+    ...getDbResilienceStatus()
+  });
+});
+
+app.post('/api/system/db-recover', async (req, res) => {
+  try {
+    const recovery = await forceReconnectPostgres();
+    res.json({
+      success: recovery.dbConnected,
+      ...recovery
+    });
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      error: err.message,
+      ...getDbResilienceStatus()
+    });
+  }
 });
 
 app.get('/api/config', async (req, res) => {
@@ -1269,10 +1302,11 @@ app.get('/api/sync/poll', async (req, res) => {
       }
     }
 
+    result.dbHealth = getDbResilienceStatus();
     res.json(result);
   } catch (err) {
     console.error('Error en /api/sync/poll:', err.message);
-    res.json({ sales: [], tasas: null, cierres: null, abonos: null, movements: null, sessionClosed: false, serverTime: new Date().toISOString() });
+    res.json({ sales: [], tasas: null, cierres: null, abonos: null, movements: null, sessionClosed: false, dbHealth: getDbResilienceStatus(), serverTime: new Date().toISOString() });
   }
 });
 
@@ -1526,16 +1560,20 @@ app.post('/api/sales', async (req, res) => {
   try {
     const saleData = req.body;
 
-    // Build unique sale fingerprint
+    // Build unique sale fingerprint (prefer explicit client_uuid if provided by Offline-First frontend)
+    const clientUuid = (saleData.client_uuid || saleData.clientUuid || '').trim();
     const clientDoc = saleData.client?.cedula_rif || saleData.client?.cedula || 'V-00000000';
     const itemsSig = (saleData.items || []).map(i => `${i.product?.id || i.product?.barcode || i.description}_${i.qty}`).join('|');
-    const signature = `${saleData.terminal || 'LOCAL'}_${clientDoc}_${saleData.totalUSD}_${itemsSig}`;
+    const signature = clientUuid
+      ? `uuid_${clientUuid}`
+      : `${saleData.terminal || 'LOCAL'}_${clientDoc}_${saleData.totalUSD}_${itemsSig}`;
 
     const now = Date.now();
     const existing = recentSalesDeduplication.get(signature);
 
-    // If identical request arrives within 3.5 seconds, return the existing confirmed sale without creating a duplicate
-    if (existing && (now - existing.timestamp < 3500)) {
+    // If identical request arrives within 3.5 seconds (or 30s if same client_uuid), return existing confirmed sale
+    const dedupWindowMs = clientUuid ? 30000 : 3500;
+    if (existing && (now - existing.timestamp < dedupWindowMs) && !existing.result?.queued) {
       console.warn(`🛡️ [Anti-Duplicación] Petición concurrente detectada (${now - existing.timestamp}ms). Retornando venta confirmada "${existing.result.factura_nro}" para evitar cobro duplicado.`);
       return res.json(existing.result);
     }
@@ -1550,15 +1588,25 @@ app.post('/api/sales', async (req, res) => {
 
     // Clean up expired cache items
     for (const [key, val] of recentSalesDeduplication.entries()) {
-      if (now - val.timestamp > 15000) {
+      if (now - val.timestamp > 35000) {
         recentSalesDeduplication.delete(key);
       }
+    }
+
+    // Si PostgreSQL estaba temporalmente desconectado y la venta se resguardó en disco (pending_tx.jsonl), responder 202 Accepted
+    if (saved.queued) {
+      return res.status(202).json(saved);
     }
 
     res.json(saved);
   } catch (err) {
     console.error('❌ Error crítico al registrar venta:', err.message);
-    res.status(500).json({ error: err.message || 'Error interno al registrar la venta.' });
+    const msg = String(err.message || '');
+    const isValidation = msg.includes('Crédito insuficiente') || msg.includes('No se puede otorgar crédito');
+    res.status(isValidation ? 400 : 500).json({
+      error: msg || 'Error interno al registrar la venta.',
+      validationError: isValidation
+    });
   }
 });
 

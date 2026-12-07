@@ -18,6 +18,7 @@ import AuxiliarCalculoPrecios from './AuxiliarCalculoPrecios';
 import { BarcodeVisualizer } from './BarcodeVisualizer';
 import { ModalCobroCashea, CasheaSaleData } from './ModalCobroCashea';
 import { ModalConciliacionPagoMovil } from './ModalConciliacionPagoMovil';
+import ModalGestionFotoProducto from './ModalGestionFotoProducto';
 
 interface CajaPOSProps {
   products: Product[];
@@ -78,6 +79,8 @@ interface CajaPOSProps {
   nextInvoiceNumber: string;
   lastInvoiceNumber: string | null;
   onLogout: () => void;
+  onEnsureOfflineSynced?: () => Promise<{ synced: boolean; remainingLocal: number; remainingServer: number; dbConnected: boolean }>;
+  onOpenFullProductEditor?: (prod: Product) => void;
 }
 
 const formatStockVal = (val: any, aGranel?: boolean) => {
@@ -132,15 +135,101 @@ export default function CajaPOS({
   getApiUrl,
   nextInvoiceNumber,
   lastInvoiceNumber,
-  onLogout
+  onLogout,
+  onEnsureOfflineSynced,
+  onOpenFullProductEditor
 }: CajaPOSProps) {
   const { showAlert, showConfirm } = useDialog();
   const [isClosingCaja, setIsClosingCaja] = useState(false);
   const [userDismissedApertura, setUserDismissedApertura] = useState(false);
   const [showAperturaModal, setShowAperturaModal] = useState(!cajaAbierta);
 
+  // Permisos de inventario según el rol del usuario activo
+  const canEditInventory = _hasPermission
+    ? _hasPermission('inventario', 'editar')
+    : (currentUser?.rol === 'Administrador' || currentUser?.rol === 'Supervisor');
+  const canDeleteInventory = _hasPermission
+    ? _hasPermission('inventario', 'eliminar')
+    : (currentUser?.rol === 'Administrador');
+
   // Right-Click Context Menu State
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; product: Product } | null>(null);
+
+  const openProductContextMenu = (e: React.MouseEvent, prod: Product) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 265;
+    const menuHeight = canEditInventory ? 320 : 170;
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 15);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 15);
+    setContextMenu({ x: Math.max(10, x), y: Math.max(10, y), product: prod });
+  };
+
+  // Selector Visual Rápido de Presentación (Unidad / Mayor-Medio / Bulto-Cartón)
+  const [presentationModal, setPresentationModal] = useState<{
+    product: Product;
+    mode: 'add' | 'replace';
+    packCount: number;
+    selectedIndex?: number;
+  } | null>(null);
+
+  const getProductPresentations = (prod: Product) => {
+    const detailPrice = parseFloat(prod.precio_detalle_usd as any) || 0;
+    const mayorPrice = parseFloat(prod.precio_mayor_usd as any) || 0;
+    const bultoPrice = parseFloat(prod.precio_bulto_usd as any) || 0;
+    const cantMayor = parseInt(prod.cantidad_mayorista as any) || 0;
+    const cantBulto = parseInt(prod.cant_bulto as any) || 0;
+
+    const options: {
+      tier: 'Detalle' | 'Mayor' | 'Bulto';
+      shortcut: string;
+      label: string;
+      unitsPerPack: number;
+      unitPriceUSD: number;
+      packPriceUSD: number;
+      imageUrl: string;
+      accent: 'emerald' | 'blue' | 'amber';
+    }[] = [
+      {
+        tier: 'Detalle',
+        shortcut: '1',
+        label: 'UNIDAD (DETAL)',
+        unitsPerPack: 1,
+        unitPriceUSD: detailPrice,
+        packPriceUSD: detailPrice,
+        imageUrl: prod.imagen_url || '',
+        accent: 'emerald'
+      }
+    ];
+
+    if (mayorPrice > 0 && cantMayor > 1) {
+      options.push({
+        tier: 'Mayor',
+        shortcut: '2',
+        label: (prod.etiqueta_mayor || '').trim().toUpperCase() || `MAYOR (x${cantMayor})`,
+        unitsPerPack: cantMayor,
+        unitPriceUSD: mayorPrice,
+        packPriceUSD: mayorPrice * cantMayor,
+        imageUrl: (prod.imagen_mayor_url || '').trim() || prod.imagen_url || '',
+        accent: 'blue'
+      });
+    }
+
+    if (bultoPrice > 0 && cantBulto > 1) {
+      options.push({
+        tier: 'Bulto',
+        shortcut: options.length === 1 ? '2' : '3',
+        label: (prod.etiqueta_bulto || '').trim().toUpperCase() || `BULTO / CAJA (x${cantBulto})`,
+        unitsPerPack: cantBulto,
+        unitPriceUSD: bultoPrice,
+        packPriceUSD: bultoPrice * cantBulto,
+        imageUrl: (prod.imagen_bulto_url || '').trim() || prod.imagen_url || '',
+        accent: 'amber'
+      });
+    }
+
+    return options;
+  };
 
   // Smart Cascade Unpack Confirmation Modal (Pilar #1 & ACID)
   const [smartUnpackModal, setSmartUnpackModal] = useState<{
@@ -223,7 +312,6 @@ export default function CajaPOS({
   // Quick Product Modals from Context Menu
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [imageManagerProduct, setImageManagerProduct] = useState<Product | null>(null);
-  const [imageManagerUrlInput, setImageManagerUrlInput] = useState<string>('');
   const [isGeneratingAiImage, setIsGeneratingAiImage] = useState<boolean>(false);
 
   // States for MODIFICAR FICHA DE PRODUCTO Modal
@@ -420,6 +508,9 @@ export default function CajaPOS({
       const data = await res.json();
       if (res.ok && data.success && data.imageUrl) {
         const updatedProd = { ...prod, imagen_url: data.imageUrl };
+        setSaleItems(prev => prev.map(i => i.product.id === updatedProd.id ? { ...i, product: { ...i.product, ...updatedProd } } : i));
+        setZoomedProduct(prev => prev && prev.id === updatedProd.id ? { ...prev, ...updatedProd } : prev);
+        setImageManagerProduct(prev => prev && prev.id === updatedProd.id ? { ...prev, ...updatedProd } : prev);
         if (onUpdateProduct) await onUpdateProduct(updatedProd);
         showAlert('✅ Imagen generada con Inteligencia Artificial y asociada al producto con éxito.', 'Imagen Generada', 'info');
       } else {
@@ -1210,6 +1301,14 @@ export default function CajaPOS({
   };
 
   const handleCyclePriceLevel = (prodId: number) => {
+    const existingItem = saleItems.find(i => i.product.id === prodId);
+    if (existingItem && !existingItem.product.a_granel) {
+      const presOptions = getProductPresentations(existingItem.product);
+      if (presOptions.length > 1) {
+        setPresentationModal({ product: existingItem.product, mode: 'replace', packCount: 1 });
+        return;
+      }
+    }
     setSaleItems(prev => prev.map(item => {
       if (item.product.id !== prodId) return item;
 
@@ -1607,6 +1706,47 @@ export default function CajaPOS({
     }
   }, [showCheckoutModal]);
 
+  // Sincronizar artículos en carrito cuando cambia el catálogo (foto IA, edición de ficha, precios o presentaciones)
+  useEffect(() => {
+    if (!products || products.length === 0) return;
+    setSaleItems(prev => {
+      if (prev.length === 0) return prev;
+      let changed = false;
+      const next = prev.map(item => {
+        const fresh = products.find(p => p.id === item.product.id);
+        if (!fresh) return item;
+        const p = item.product;
+        const fieldsChanged =
+          p.imagen_url !== fresh.imagen_url ||
+          p.imagen_mayor_url !== fresh.imagen_mayor_url ||
+          p.imagen_bulto_url !== fresh.imagen_bulto_url ||
+          p.etiqueta_mayor !== fresh.etiqueta_mayor ||
+          p.etiqueta_bulto !== fresh.etiqueta_bulto ||
+          p.preguntar_presentacion !== fresh.preguntar_presentacion ||
+          p.description !== fresh.description ||
+          p.barcode !== fresh.barcode ||
+          p.stock_actual !== fresh.stock_actual ||
+          p.precio_detalle_usd !== fresh.precio_detalle_usd ||
+          p.precio_mayor_usd !== fresh.precio_mayor_usd ||
+          p.precio_bulto_usd !== fresh.precio_bulto_usd ||
+          p.cantidad_mayorista !== fresh.cantidad_mayorista ||
+          p.cant_bulto !== fresh.cant_bulto ||
+          p.exento_impuesto !== fresh.exento_impuesto ||
+          p.porcentaje_impuesto !== fresh.porcentaje_impuesto ||
+          p.es_combo !== fresh.es_combo;
+        if (!fieldsChanged) return item;
+        changed = true;
+        return {
+          ...item,
+          product: fresh,
+          exento_impuesto: fresh.exento_impuesto,
+          porcentaje_impuesto: fresh.porcentaje_impuesto
+        };
+      });
+      return changed ? next : prev;
+    });
+  }, [products]);
+
   // Clamp selection index
   useEffect(() => {
     if (saleItems.length === 0) {
@@ -1618,42 +1758,54 @@ export default function CajaPOS({
     }
   }, [saleItems, selectedItemIndex]);
 
-  // Keyboard navigation inside the cart
+  // Keyboard navigation & quantity control inside the cart (ArrowUp/Down select row, ArrowRight/Left or +/- adjust qty)
   useEffect(() => {
     const handleCartKeys = (e: KeyboardEvent) => {
+      if (saleItems.length === 0) return;
+
+      // No interceptar atajos si hay algún modal/dialogo abierto sobre Caja POS
+      const anyModalOpen =
+        showCheckoutModal || showCierreModal || showAperturaModal ||
+        Boolean(presentationModal) || Boolean(smartUnpackModal) ||
+        Boolean(document.querySelector('.fixed.inset-0'));
+      if (anyModalOpen) return;
+
       const activeEl = document.activeElement;
+      const isEmptySearchInput = activeEl === searchInputRef.current && !searchProdTerm.trim();
       const isInputActive = activeEl && (
         activeEl.tagName === 'INPUT' ||
         activeEl.tagName === 'SELECT' ||
         activeEl.tagName === 'TEXTAREA'
       );
-      if (isInputActive) return;
+      if (isInputActive && !isEmptySearchInput) return;
 
-      if (saleItems.length === 0) return;
+      const activeIdx = selectedItemIndex >= 0 && selectedItemIndex < saleItems.length ? selectedItemIndex : saleItems.length - 1;
+      const selectedItem = saleItems[activeIdx];
 
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setSelectedItemIndex(prev => Math.max(0, prev - 1));
+        setSelectedItemIndex(Math.max(0, activeIdx - 1));
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setSelectedItemIndex(prev => Math.min(saleItems.length - 1, prev + 1));
-      } else if (e.key === '+' || e.key === 'Add') {
+        setSelectedItemIndex(Math.min(saleItems.length - 1, activeIdx + 1));
+      } else if (e.key === 'ArrowRight' || e.key === '+' || e.key === 'Add') {
         e.preventDefault();
-        const selectedItem = saleItems[selectedItemIndex];
         if (selectedItem) {
           const step = selectedItem.product.a_granel ? 0.1 : 1;
           handleUpdateItemQty(selectedItem.product.id, selectedItem.qty + step);
         }
-      } else if (e.key === '-' || e.key === 'Subtract') {
+      } else if (e.key === 'ArrowLeft' || e.key === '-' || e.key === 'Subtract') {
         e.preventDefault();
-        const selectedItem = saleItems[selectedItemIndex];
         if (selectedItem) {
           const step = selectedItem.product.a_granel ? 0.1 : 1;
-          handleUpdateItemQty(selectedItem.product.id, Math.max(0.001, selectedItem.qty - step));
+          const minQty = selectedItem.product.a_granel ? 0.1 : 1;
+          const nextQty = Math.max(minQty, Math.round((selectedItem.qty - step) * 1000) / 1000);
+          if (nextQty !== selectedItem.qty) {
+            handleUpdateItemQty(selectedItem.product.id, nextQty);
+          }
         }
-      } else if (e.key === 'Delete' || e.key === 'Del') {
+      } else if (!isEmptySearchInput && (e.key === 'Delete' || e.key === 'Del')) {
         e.preventDefault();
-        const selectedItem = saleItems[selectedItemIndex];
         if (selectedItem) {
           handleRemoveItem(selectedItem.product.id);
         }
@@ -1661,7 +1813,11 @@ export default function CajaPOS({
     };
     window.addEventListener('keydown', handleCartKeys);
     return () => window.removeEventListener('keydown', handleCartKeys);
-  }, [saleItems, selectedItemIndex]);
+  }, [
+    saleItems, selectedItemIndex, searchProdTerm,
+    showCheckoutModal, showCierreModal, showAperturaModal,
+    presentationModal, smartUnpackModal
+  ]);
 
 
   // Mixed payment values
@@ -2172,11 +2328,13 @@ export default function CajaPOS({
       const useCostPrice = !!selectedClient?.aplica_precio_costo;
 
       if (existing) {
+        const existingIdx = prev.findIndex(item => item.product.id === prod.id);
         const nextQty = existing.qty + finalQty;
         if (nextQty > prod.stock_actual) {
           showToast(`No hay disponibilidad suficiente. Stock máximo disponible: ${formatStockVal(prod.stock_actual, prod.a_granel)}${!prod.a_granel ? ' uds' : ''}`, 'error');
           return prev;
         }
+        if (existingIdx >= 0) setSelectedItemIndex(existingIdx);
         showToast(`Se agregaron ${formattedQty} ${itemUnit} de "${prod.description}" al carrito.`, 'success');
         const { priceUSD, priceType } = determinePriceAndType(prod, nextQty, useCostPrice);
         return prev.map(item =>
@@ -2185,6 +2343,7 @@ export default function CajaPOS({
             : item
         );
       } else {
+        setSelectedItemIndex(prev.length);
         const { priceUSD, priceType } = determinePriceAndType(prod, finalQty, useCostPrice);
         showToast(`Se agregó "${prod.description}" (${formattedQty} ${itemUnit}) al carrito.`, 'success');
         return [...prev, {
@@ -2276,8 +2435,156 @@ export default function CajaPOS({
       return;
     }
 
+    // Selector Visual de Presentación: solo abre automáticamente en los productos marcados con "Preguntar presentación al escanear"
+    if (prod.preguntar_presentacion === true) {
+      const presOptions = getProductPresentations(prod);
+      if (presOptions.length > 1) {
+        setPresentationModal({ product: prod, mode: 'add', packCount: Math.max(1, Math.round(qty) || 1) });
+        return;
+      }
+    }
+
     executeAddProduct(prod, qty);
   };
+
+  const handleSelectPresentationOption = (unitsPerPack: number, tierLabel: string) => {
+    if (!presentationModal) return;
+    const { product, mode, packCount } = presentationModal;
+    const totalUnits = Math.max(1, Math.round(unitsPerPack * Math.max(1, packCount)));
+
+    if (mode === 'replace') {
+      if (totalUnits > product.stock_actual) {
+        showToast(`Stock insuficiente para ${tierLabel} (${totalUnits} uds). Disponible: ${formatStockVal(product.stock_actual, product.a_granel)} uds`, 'error');
+        return;
+      }
+      const useCostPrice = !!selectedClient?.aplica_precio_costo;
+      const { priceUSD, priceType } = determinePriceAndType(product, totalUnits, useCostPrice);
+      setSaleItems(prev => prev.map(item =>
+        item.product.id === product.id
+          ? { ...item, qty: totalUnits, priceUSD, priceType, totalUSD: totalUnits * priceUSD }
+          : item
+      ));
+      showToast(`Presentación cambiada a ${tierLabel} (${totalUnits} uds)`, 'info');
+      setPresentationModal(null);
+      focusSearchInput();
+    } else {
+      const existingInCart = saleItems.find(i => i.product.id === product.id)?.qty || 0;
+      if (existingInCart + totalUnits > product.stock_actual) {
+        showToast(`Stock insuficiente para agregar ${tierLabel} (${totalUnits} uds). Disponible restante: ${Math.max(0, product.stock_actual - existingInCart)} uds`, 'error');
+        return;
+      }
+      setPresentationModal(null);
+      executeAddProduct(product, totalUnits);
+    }
+  };
+
+  useEffect(() => {
+    if (!presentationModal) return;
+
+    // Quitar foco del buscador de fondo al abrir el selector visual (también tras 60ms por si focusSearchInput tenía un timeout pendiente)
+    const blurOutsideModal = () => {
+      const el = document.activeElement;
+      if (el instanceof HTMLElement && el.dataset.presentationQtyInput !== 'true') {
+        el.blur();
+      }
+      if (searchInputRef.current && document.activeElement === searchInputRef.current) {
+        searchInputRef.current.blur();
+      }
+    };
+    blurOutsideModal();
+    const blurTimer = window.setTimeout(blurOutsideModal, 60);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPresentationModal(null);
+        focusSearchInput();
+        return;
+      }
+
+      // Permitir escribir números SOLO si el foco está explícitamente en el input "Cant." del modal
+      const activeEl = document.activeElement;
+      const isModalQtyInput = activeEl instanceof HTMLElement && activeEl.dataset.presentationQtyInput === 'true';
+      if (isModalQtyInput) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          activeEl.blur();
+        }
+        return;
+      }
+
+      // Asegurar que ninguna tecla se filtre hacia el buscador trasero
+      if (searchInputRef.current && document.activeElement === searchInputRef.current) {
+        searchInputRef.current.blur();
+      }
+
+      const normalizedDigit =
+        /^[1-9]$/.test(e.key) ? e.key :
+        /^Digit([1-9])$/.test(e.code) ? e.code.slice(5) :
+        /^Numpad([1-9])$/.test(e.code) ? e.code.slice(6) : '';
+
+      if (normalizedDigit) {
+        const options = getProductPresentations(presentationModal.product);
+        const matched = options.find(opt => opt.shortcut === normalizedDigit);
+        e.preventDefault();
+        e.stopPropagation();
+        if (matched) {
+          handleSelectPresentationOption(matched.unitsPerPack, matched.label);
+        }
+        return;
+      }
+
+      const options = getProductPresentations(presentationModal.product);
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPresentationModal(prev => {
+          if (!prev || options.length === 0) return prev;
+          const curr = prev.selectedIndex ?? 0;
+          return { ...prev, selectedIndex: (curr + 1) % options.length };
+        });
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPresentationModal(prev => {
+          if (!prev || options.length === 0) return prev;
+          const curr = prev.selectedIndex ?? 0;
+          return { ...prev, selectedIndex: (curr - 1 + options.length) % options.length };
+        });
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        const curr = Math.min(options.length - 1, Math.max(0, presentationModal.selectedIndex ?? 0));
+        const chosen = options[curr];
+        if (chosen) {
+          handleSelectPresentationOption(chosen.unitsPerPack, chosen.label);
+        }
+        return;
+      }
+      if (e.key === '+' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPresentationModal(prev => prev ? { ...prev, packCount: Math.max(1, prev.packCount + 1) } : null);
+        return;
+      }
+      if (e.key === '-' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPresentationModal(prev => prev ? { ...prev, packCount: Math.max(1, prev.packCount - 1) } : null);
+        return;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.clearTimeout(blurTimer);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [presentationModal, saleItems, selectedClient]);
 
   const handleConfirmSmartUnpack = async () => {
     if (!smartUnpackModal) return;
@@ -2897,6 +3204,8 @@ export default function CajaPOS({
         pagos.push({ metodo: 'EfectivoBs', monto: data.inicialVES, montoUSD: data.inicialUSD, montoVES: data.inicialVES });
       } else if (data.metodoInicial === 'TarjetaBs') {
         pagos.push({ metodo: 'TarjetaBs', monto: data.inicialVES, montoUSD: data.inicialUSD, montoVES: data.inicialVES, reference: data.refInicial || '' });
+      } else if (data.metodoInicial === 'Biopago') {
+        pagos.push({ metodo: 'Biopago', monto: data.inicialVES, montoUSD: data.inicialUSD, montoVES: data.inicialVES, reference: data.refInicial || '', bancoEmisor: 'Biopago BDV' });
       } else if (data.metodoInicial === 'PagoMovil') {
         pagos.push({ metodo: 'PagoMovil', monto: data.inicialVES, montoUSD: data.inicialUSD, montoVES: data.inicialVES, reference: data.refInicial || '', bancoEmisor: 'Pago Móvil Inicial' });
       } else if (data.metodoInicial === 'AppCashea') {
@@ -3699,6 +4008,33 @@ export default function CajaPOS({
 
   const handleConfirmCierre = async () => {
     if (!cierreResult) return;
+
+    // Sincronización exprés automática antes de cerrar caja si existen ventas en contingencia
+    if (onEnsureOfflineSynced) {
+      setIsSendingWa(true);
+      let syncCheck = await onEnsureOfflineSynced();
+      const totalPending = (syncCheck.remainingLocal || 0) + (syncCheck.remainingServer || 0);
+      if (totalPending > 0 || !syncCheck.dbConnected) {
+        setIsSendingWa(false);
+        const retryNow = await showConfirm(
+          `La base de datos está terminando de reconectar${totalPending > 0 ? ` (${totalPending} venta(s) en respaldo local)` : ''}.\n\n` +
+          `• Pulse "Reintentar Conexión" para recuperar la BD automáticamente ahora.\n` +
+          `• Pulse "Cerrar Igual" para continuar (las ventas y el cierre se sincronizarán solos al reconectar).`,
+          'Sincronización de Respaldo Activa',
+          { confirmLabel: 'Reintentar Conexión', cancelLabel: 'Cerrar Igual' }
+        );
+        if (retryNow) {
+          setIsSendingWa(true);
+          syncCheck = await onEnsureOfflineSynced();
+          setIsSendingWa(false);
+          const stillPending = (syncCheck.remainingLocal || 0) + (syncCheck.remainingServer || 0);
+          if (stillPending > 0 || !syncCheck.dbConnected) {
+            return;
+          }
+        }
+      }
+    }
+
     setIsClosingCaja(true);
     setShowAperturaModal(false);
     setIsSendingWa(true);
@@ -4519,14 +4855,28 @@ export default function CajaPOS({
         {/* SALE ITEMS TABLE - Light Mode */}
         <div className="flex-grow bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col min-h-0">
           <div className="flex-grow overflow-y-auto">
+            {(() => {
+              const cartPhotoSize = companyConfig?.tamano_foto_buscador_pos || 'mediana';
+              const cartImgStylesMap: Record<string, { box: string; icon: string; col: string }> = {
+                pequena: { box: 'w-8 h-8 rounded-md', icon: 'w-3.5 h-3.5', col: 'w-[6%]' },
+                mediana: { box: 'w-11 h-11 rounded-lg', icon: 'w-5 h-5', col: 'w-[8%]' },
+                grande: { box: 'w-14 h-14 rounded-xl', icon: 'w-6 h-6', col: 'w-[9%]' },
+                extragrande: { box: 'w-16 h-16 sm:w-20 sm:h-20 rounded-2xl', icon: 'w-8 h-8', col: 'w-[11%]' },
+                enorme: { box: 'w-20 h-20 sm:w-24 sm:h-24 rounded-2xl', icon: 'w-9 h-9', col: 'w-[12%]' },
+                gigante: { box: 'w-24 h-24 sm:w-28 sm:h-28 rounded-2xl', icon: 'w-10 h-10', col: 'w-[13%]' }
+              };
+              const cartImgStyles = cartImgStylesMap[cartPhotoSize] || cartImgStylesMap.mediana;
+              const descColWidth = cartPhotoSize === 'extragrande' ? 'w-[25%]' : cartPhotoSize === 'grande' ? 'w-[27%]' : cartPhotoSize === 'mediana' ? 'w-[28%]' : 'w-[30%]';
+              return (
             <table className="w-full table-fixed border-collapse text-left">
               <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 z-10">
                 <tr className="text-slate-550 text-xs">
-                  <th className="px-3 py-2.5 w-[14%] whitespace-nowrap">CÓDIGO</th>
-                  <th className="px-3 py-2.5 w-[32%]">DESCRIPCIÓN</th>
+                  <th className={`px-2 py-2.5 ${cartImgStyles.col} text-center whitespace-nowrap`}>FOTO</th>
+                  <th className="px-3 py-2.5 w-[12%] whitespace-nowrap">CÓDIGO</th>
+                  <th className={`px-3 py-2.5 ${descColWidth}`}>DESCRIPCIÓN</th>
                   <th className="px-2 py-2.5 w-[11%] text-center whitespace-nowrap">TIPO P.</th>
-                  <th className="px-2 py-2.5 w-[14%] text-center whitespace-nowrap">CANTIDAD</th>
-                  <th className="px-3 py-2.5 w-[13%] text-right whitespace-nowrap font-extrabold">PRECIO U.</th>
+                  <th className="px-2 py-2.5 w-[13%] text-center whitespace-nowrap">CANTIDAD</th>
+                  <th className="px-3 py-2.5 w-[12%] text-right whitespace-nowrap font-extrabold">PRECIO U.</th>
                   <th className="px-3 py-2.5 w-[13%] text-right whitespace-nowrap font-extrabold">TOTAL</th>
                   <th className="px-1 py-2.5 w-[3%] text-center">
                     {saleItems.length > 0 && (
@@ -4545,20 +4895,63 @@ export default function CajaPOS({
               <tbody className="divide-y divide-slate-100 text-slate-700">
                 {saleItems.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="text-center py-16 text-slate-450 font-sans text-xs">
+                    <td colSpan={8} className="text-center py-16 text-slate-450 font-sans text-xs">
                       No hay artículos cargados en la venta actual. Use el buscador de arriba.
                     </td>
                   </tr>
                 ) : (
                   saleItems.map((item, idx) => {
                     const isSelected = idx === selectedItemIndex;
+                    const liveProd = products.find(p => p.id === item.product.id) || item.product;
+                    const activePhotoUrl =
+                      item.priceType === 'Bulto' && liveProd.imagen_bulto_url
+                        ? liveProd.imagen_bulto_url
+                        : item.priceType === 'Mayor' && liveProd.imagen_mayor_url
+                        ? liveProd.imagen_mayor_url
+                        : liveProd.imagen_url;
                     return (
                       <tr
                         key={item.product.id}
                         onClick={() => setSelectedItemIndex(idx)}
+                        onContextMenu={(e) => {
+                          setSelectedItemIndex(idx);
+                          openProductContextMenu(e, liveProd);
+                        }}
                         className={`cursor-pointer hover:bg-slate-50/50 transition-all ${isSelected ? 'bg-blue-50/70 border-l-2 border-winter-blueBtn shadow-sm' : ''
                           }`}
                       >
+                        <td className="px-2 py-1.5 text-center align-middle">
+                          <div
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedItemIndex(idx);
+                              setZoomedProduct(liveProd);
+                            }}
+                            onContextMenu={(e) => {
+                              setSelectedItemIndex(idx);
+                              openProductContextMenu(e, liveProd);
+                            }}
+                            title="Clic Izquierdo: Ampliar | Clic Derecho: Menú del Producto"
+                            className={`mx-auto ${cartImgStyles.box} bg-slate-50 border border-slate-200 flex items-center justify-center overflow-hidden shadow-2xs hover:border-sky-400 hover:shadow-sm transition-all`}
+                          >
+                            {activePhotoUrl ? (
+                              <img
+                                key={`cart-img-${item.product.id}-${activePhotoUrl}`}
+                                src={formatImageUrl(activePhotoUrl)}
+                                alt={item.product.description}
+                                className="w-full h-full object-contain p-0.5"
+                                onLoad={(e) => {
+                                  (e.currentTarget as HTMLImageElement).style.display = 'block';
+                                }}
+                                onError={(e) => {
+                                  (e.currentTarget as HTMLImageElement).style.display = 'none';
+                                }}
+                              />
+                            ) : (
+                              <Package className={`${cartImgStyles.icon} text-slate-400`} />
+                            )}
+                          </div>
+                        </td>
                         <td className="px-3 py-2.5 font-bold font-mono text-slate-450 truncate" title={item.product.barcode}>{item.product.barcode}</td>
                         <td className="px-3 py-2.5 font-sans select-text">
                           <div className="flex items-center gap-1.5 flex-wrap">
@@ -4666,6 +5059,8 @@ export default function CajaPOS({
                 )}
               </tbody>
             </table>
+              );
+            })()}
           </div>
         </div>
 
@@ -4676,24 +5071,17 @@ export default function CajaPOS({
 
         {/* PRODUCT VISUAL PREVIEW CARD (Selected or Active Item in Cart) */}
         {(() => {
-          const activeItem = (selectedItemIndex >= 0 && saleItems[selectedItemIndex])
+          const rawActiveItem = (selectedItemIndex >= 0 && saleItems[selectedItemIndex])
             ? saleItems[selectedItemIndex].product
             : (saleItems.length > 0 ? saleItems[saleItems.length - 1].product : null);
+          const activeItem = rawActiveItem ? (products.find(p => p.id === rawActiveItem.id) || rawActiveItem) : null;
 
           if (!activeItem) return null;
 
           return (
             <div
               onClick={() => activeItem.imagen_url && setZoomedProduct(activeItem)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                const menuWidth = 250;
-                const menuHeight = 350;
-                const x = Math.min(e.clientX, window.innerWidth - menuWidth - 15);
-                const y = Math.min(e.clientY, window.innerHeight - menuHeight - 15);
-                setContextMenu({ x: Math.max(10, x), y: Math.max(10, y), product: activeItem });
-              }}
+              onContextMenu={(e) => openProductContextMenu(e, activeItem)}
               className="bg-white border border-blue-200 rounded-xl p-3 shadow-sm flex items-center gap-3 bg-gradient-to-r from-blue-50/40 to-white transition-all cursor-pointer hover:border-blue-400 hover:shadow-md group select-none"
               title="Clic Izquierdo: Ampliar Foto | Clic Derecho: Menú de Opciones del Producto"
             >
@@ -9148,7 +9536,8 @@ export default function CajaPOS({
             <div className="p-6 bg-slate-100/70 flex items-center justify-center min-h-[320px] max-h-[60vh] overflow-hidden relative">
               {zoomedProduct.imagen_url ? (
                 <img
-                  src={zoomedProduct.imagen_url}
+                  key={`zoom-img-${zoomedProduct.id}-${zoomedProduct.imagen_url}`}
+                  src={formatImageUrl(zoomedProduct.imagen_url)}
                   alt={zoomedProduct.description}
                   className="max-h-[50vh] max-w-full object-contain rounded-xl shadow-lg bg-white p-2 border border-slate-200"
                 />
@@ -9262,174 +9651,136 @@ export default function CajaPOS({
             </div>
           </div>
 
-          <div className="p-1 space-y-1 font-bold">
+          <div className="p-1.5 space-y-1 font-bold">
 
-            {/* 1. Modificar Ficha Técnica */}
-            <button
-              type="button"
-              onClick={() => {
-                const prod = contextMenu.product;
-                setContextMenu(null);
-                setEditingProduct(prod);
-              }}
-              className="w-full text-left px-2.5 py-1.5 hover:bg-slate-100 hover:text-slate-900 rounded-lg flex items-center gap-2 transition-colors"
-            >
-              <Edit className="w-3.5 h-3.5 text-slate-600 flex-shrink-0" />
-              <span>Modificar Ficha Técnica</span>
-            </button>
-
-            <div className="border-t border-slate-100 my-1"></div>
-
-            {/* 2. Generar Foto con IA */}
-            <button
-              type="button"
-              onClick={() => {
-                const prod = contextMenu.product;
-                setContextMenu(null);
-                handleGenerateAiImageForProduct(prod);
-              }}
-              className="w-full text-left px-2.5 py-1.5 hover:bg-indigo-50 hover:text-indigo-900 rounded-lg flex items-center gap-2 transition-colors"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-amber-500 flex-shrink-0" />
-              <span>Generar Foto con IA</span>
-            </button>
-
-            {/* 6. Ver Imagen Ampliada */}
-            {contextMenu.product.imagen_url && (
+            {/* 1. Modificar Ficha Técnica (Solo con permiso de editar inventario) */}
+            {canEditInventory && (
               <button
                 type="button"
                 onClick={() => {
                   const prod = contextMenu.product;
                   setContextMenu(null);
-                  setZoomedProduct(prod);
+                  if (onOpenFullProductEditor) {
+                    onOpenFullProductEditor(prod);
+                  } else {
+                    setEditingProduct(prod);
+                  }
                 }}
-                className="w-full text-left px-2.5 py-1.5 hover:bg-emerald-50 hover:text-emerald-900 rounded-lg flex items-center gap-2 transition-colors text-emerald-700"
+                className="w-full text-left px-2.5 py-1.5 hover:bg-slate-100 hover:text-slate-900 rounded-lg flex items-center gap-2 transition-colors cursor-pointer"
               >
-                <ZoomIn className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
-                <span>Ver Imagen Ampliada</span>
+                <Edit className="w-3.5 h-3.5 text-slate-600 flex-shrink-0" />
+                <span>Modificar Ficha Técnica</span>
               </button>
             )}
 
-            {/* 7. Eliminar Producto */}
-            <div className="border-t border-slate-100 my-1"></div>
+            {/* 2. Cambiar Presentación (disponible para todos los roles si tiene Mayor/Bulto) */}
+            {getProductPresentations(contextMenu.product).length > 1 && saleItems.some(i => i.product.id === contextMenu.product.id) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const prod = contextMenu.product;
+                  setContextMenu(null);
+                  setPresentationModal({ product: prod, mode: 'replace', packCount: 1 });
+                }}
+                className="w-full text-left px-2.5 py-1.5 hover:bg-sky-50 hover:text-sky-900 text-sky-700 rounded-lg flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Package className="w-3.5 h-3.5 text-sky-600 flex-shrink-0" />
+                <span>Cambiar Presentación</span>
+              </button>
+            )}
+
+            {/* 3. Ver Imagen Ampliada (disponible para todos los roles) */}
             <button
               type="button"
-              disabled={contextMenu.product.stock_actual > 0}
-              onClick={async () => {
+              onClick={() => {
                 const prod = contextMenu.product;
                 setContextMenu(null);
-                if (prod.stock_actual > 0) return;
-                const ok = await showConfirm(`¿Eliminar permanentemente "${prod.description}"?`, 'Confirmar Eliminación', { confirmLabel: 'Eliminar', isDanger: true });
-                if (ok && onDeleteProduct) {
-                  await onDeleteProduct(prod.id);
-                  showAlert('🗑️ Producto eliminado del sistema.', 'Producto Eliminado', 'info');
-                }
+                setZoomedProduct(prod);
               }}
-              className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center gap-2 transition-colors ${contextMenu.product.stock_actual > 0
-                  ? 'opacity-40 cursor-not-allowed text-slate-400'
-                  : 'hover:bg-rose-50 text-rose-600 hover:text-rose-700'
-                }`}
-              title={contextMenu.product.stock_actual > 0 ? "Solo se puede eliminar con existencia 0" : "Eliminar producto"}
+              className="w-full text-left px-2.5 py-1.5 hover:bg-emerald-50 hover:text-emerald-900 rounded-lg flex items-center gap-2 transition-colors text-emerald-700 cursor-pointer"
             >
-              <Minus className="w-3.5 h-3.5 text-rose-600 flex-shrink-0" />
-              <span>Eliminar Producto</span>
+              <ZoomIn className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
+              <span>Ver Imagen y Precios</span>
             </button>
+
+            {/* 4. Gestión de Imágenes (Solo con permiso de editar inventario) */}
+            {canEditInventory && (
+              <>
+                <div className="border-t border-slate-100 my-1"></div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const prod = contextMenu.product;
+                    setContextMenu(null);
+                    setImageManagerProduct(prod);
+                  }}
+                  className="w-full text-left px-2.5 py-1.5 hover:bg-blue-50 hover:text-blue-900 rounded-lg flex items-center gap-2 transition-colors cursor-pointer"
+                >
+                  <ImageIcon className="w-3.5 h-3.5 text-blue-600 flex-shrink-0" />
+                  <span>Gestionar Foto y Propuestas</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const prod = contextMenu.product;
+                    setContextMenu(null);
+                    handleGenerateAiImageForProduct(prod);
+                  }}
+                  className="w-full text-left px-2.5 py-1.5 hover:bg-indigo-50 hover:text-indigo-900 rounded-lg flex items-center gap-2 transition-colors cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-amber-500 flex-shrink-0" />
+                  <span>Generar Foto con IA</span>
+                </button>
+              </>
+            )}
+
+            {/* 5. Eliminar Producto (Solo con permiso de eliminar inventario) */}
+            {canDeleteInventory && (
+              <>
+                <div className="border-t border-slate-100 my-1"></div>
+                <button
+                  type="button"
+                  disabled={contextMenu.product.stock_actual > 0}
+                  onClick={async () => {
+                    const prod = contextMenu.product;
+                    setContextMenu(null);
+                    if (prod.stock_actual > 0) return;
+                    const ok = await showConfirm(`¿Eliminar permanentemente "${prod.description}"?`, 'Confirmar Eliminación', { confirmLabel: 'Eliminar', isDanger: true });
+                    if (ok && onDeleteProduct) {
+                      await onDeleteProduct(prod.id);
+                      showAlert('🗑️ Producto eliminado del sistema.', 'Producto Eliminado', 'info');
+                    }
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center gap-2 transition-colors ${contextMenu.product.stock_actual > 0
+                      ? 'opacity-40 cursor-not-allowed text-slate-400'
+                      : 'hover:bg-rose-50 text-rose-600 hover:text-rose-700 cursor-pointer'
+                    }`}
+                  title={contextMenu.product.stock_actual > 0 ? "Solo se puede eliminar con existencia 0" : "Eliminar producto"}
+                >
+                  <Minus className="w-3.5 h-3.5 text-rose-600 flex-shrink-0" />
+                  <span>Eliminar Producto</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}
 
-      {/* QUICK IMAGE MANAGER MODAL */}
+      {/* VISOR EN GRANDE Y PROPUESTAS DE FOTO (GESTIONAR FOTO) */}
       {imageManagerProduct && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 font-sans">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 animate-in fade-in zoom-in duration-150">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2">
-                <div className="p-2 bg-blue-50 text-blue-600 rounded-xl">
-                  <ImageIcon className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-slate-800 text-sm">Gestionar Foto del Producto</h3>
-                  <p className="text-xs text-slate-500 font-mono">{imageManagerProduct.barcode} • {imageManagerProduct.description}</p>
-                </div>
-              </div>
-              <button onClick={() => setImageManagerProduct(null)} className="text-slate-400 hover:text-slate-600">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">URL Directa de Imagen (HTTPS)</label>
-                <input
-                  type="text"
-                  placeholder="https://ejemplo.com/imagen.jpg"
-                  value={imageManagerUrlInput}
-                  onChange={(e) => setImageManagerUrlInput(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs font-mono focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">o Subir Archivo Local (JPG, PNG)</label>
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file && imageManagerProduct) {
-                      const reader = new FileReader();
-                      reader.onload = async () => {
-                        const base64 = reader.result as string;
-                        const updated = { ...imageManagerProduct, imagen_url: base64 };
-                        if (onUpdateProduct) await onUpdateProduct(updated);
-                        setImageManagerProduct(null);
-                        showAlert('✅ Imagen subida y asociada exitosamente.', 'Imagen Guardada', 'info');
-                      };
-                      reader.readAsDataURL(file);
-                    }
-                  }}
-                  className="w-full text-xs text-slate-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between pt-3 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => handleGenerateAiImageForProduct(imageManagerProduct)}
-                disabled={isGeneratingAiImage}
-                className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold rounded-xl flex items-center gap-1 border border-amber-200"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                <span>{isGeneratingAiImage ? 'Generando...' : 'Generar con IA'}</span>
-              </button>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setImageManagerProduct(null)}
-                  className="px-3 py-1.5 text-slate-600 hover:bg-slate-100 text-xs font-bold rounded-xl"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (imageManagerProduct) {
-                      const updated = { ...imageManagerProduct, imagen_url: imageManagerUrlInput.trim() };
-                      if (onUpdateProduct) await onUpdateProduct(updated);
-                      setImageManagerProduct(null);
-                      showAlert('✅ Imagen actualizada con éxito.', 'Imagen Guardada', 'info');
-                    }
-                  }}
-                  className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-sm"
-                >
-                  Guardar Imagen
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+        <ModalGestionFotoProducto
+          product={imageManagerProduct}
+          getApiUrl={getApiUrl}
+          onClose={() => setImageManagerProduct(null)}
+          onApplyImage={async (updatedProd) => {
+            setSaleItems(prev => prev.map(i => i.product.id === updatedProd.id ? { ...i, product: { ...i.product, ...updatedProd } } : i));
+            setZoomedProduct(prev => prev && prev.id === updatedProd.id ? { ...prev, ...updatedProd } : prev);
+            setImageManagerProduct(updatedProd);
+            if (onUpdateProduct) await onUpdateProduct(updatedProd);
+          }}
+        />
       )}
 
       {/* MODAL: MODIFICAR FICHA DE PRODUCTO - 2 Column Responsive Grid matching Inventario */}
@@ -10079,6 +10430,208 @@ export default function CajaPOS({
           </div>
         </div>
       )}
+
+      {/* SELECTOR VISUAL RÁPIDO DE PRESENTACIÓN (UNIDAD / MAYOR-MEDIO / BULTO-CARTÓN) */}
+      {presentationModal && (() => {
+        const prod = presentationModal.product;
+        const options = getProductPresentations(prod);
+        const existingInCart = presentationModal.mode === 'add'
+          ? (saleItems.find(i => i.product.id === prod.id)?.qty || 0)
+          : 0;
+        const remainingStock = Math.max(0, (prod.stock_actual || 0) - existingInCart);
+        const packCount = Math.max(1, presentationModal.packCount || 1);
+
+        return (
+          <div
+            className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs z-[9995] flex items-center justify-center p-4 animate-in fade-in duration-150"
+            onClick={() => { setPresentationModal(null); focusSearchInput(); }}
+          >
+            <div
+              className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl overflow-hidden animate-in zoom-in-95 duration-150"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Header */}
+              <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 px-5 py-3.5 text-white flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-mono font-bold bg-sky-500/20 text-sky-300 border border-sky-400/30 px-2 py-0.5 rounded uppercase">
+                      {prod.barcode}
+                    </span>
+                    <span className="text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 px-2 py-0.5 rounded">
+                      Stock disp.: {formatStockVal(remainingStock, prod.a_granel)} uds
+                    </span>
+                  </div>
+                  <h3 className="text-base sm:text-lg font-black uppercase tracking-tight truncate mt-1">
+                    {prod.description}
+                  </h3>
+                  <p className="text-[11px] text-slate-300 font-sans">
+                    Seleccione con clic, flechas <strong className="text-white font-mono">[←][→]</strong> + <strong className="text-white font-mono">[Enter]</strong> o tecla <strong className="text-white font-mono">[1]</strong>, <strong className="text-white font-mono">[2]</strong>{options.length >= 3 ? <> o <strong className="text-white font-mono">[3]</strong></> : ''}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0">
+                  {/* Multiplicador rápido de cantidad de paquetes */}
+                  <div className="bg-white/10 border border-white/20 rounded-xl px-2.5 py-1.5 flex items-center gap-1.5">
+                    <span className="text-[10px] font-bold uppercase text-slate-300">Cant.:</span>
+                    <button
+                      type="button"
+                      onClick={() => setPresentationModal(prev => prev ? { ...prev, packCount: Math.max(1, prev.packCount - 1) } : null)}
+                      className="w-6 h-6 rounded-lg bg-white/15 hover:bg-white/25 text-white font-black flex items-center justify-center cursor-pointer"
+                    >
+                      -
+                    </button>
+                    <input
+                      type="number"
+                      data-presentation-qty-input="true"
+                      min={1}
+                      value={packCount}
+                      onChange={(e) => {
+                        const v = Math.max(1, parseInt(e.target.value) || 1);
+                        setPresentationModal(prev => prev ? { ...prev, packCount: v } : null);
+                      }}
+                      className="w-11 bg-white text-slate-900 rounded-lg text-center font-mono font-black text-sm py-0.5 focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setPresentationModal(prev => prev ? { ...prev, packCount: prev.packCount + 1 } : null)}
+                      className="w-6 h-6 rounded-lg bg-white/15 hover:bg-white/25 text-white font-black flex items-center justify-center cursor-pointer"
+                    >
+                      +
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => { setPresentationModal(null); focusSearchInput(); }}
+                    className="p-1.5 rounded-xl bg-white/10 hover:bg-rose-500/80 text-white transition-all cursor-pointer"
+                    title="Cerrar (Esc)"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Tarjetas Visuales de Presentaciones */}
+              <div className={`p-5 grid grid-cols-1 ${options.length === 2 ? 'sm:grid-cols-2' : 'sm:grid-cols-3'} gap-4 bg-slate-50`}>
+                {options.map((opt, idx) => {
+                  const totalUnits = opt.unitsPerPack * packCount;
+                  const totalUsd = opt.packPriceUSD * packCount;
+                  const totalVes = totalUsd * tasaDia;
+                  const hasEnoughStock = totalUnits <= remainingStock;
+                  const isSelectedCard = idx === Math.min(options.length - 1, Math.max(0, presentationModal.selectedIndex ?? 0));
+
+                  const accentStyles = opt.accent === 'emerald'
+                    ? {
+                        border: 'border-emerald-300 hover:border-emerald-500 hover:ring-emerald-200',
+                        selectedRing: 'border-emerald-500 ring-4 ring-emerald-300/70 shadow-xl -translate-y-0.5 bg-emerald-50/20',
+                        badge: 'bg-emerald-600 text-white',
+                        unitTag: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+                        price: 'text-emerald-700',
+                        btn: 'bg-emerald-600 group-hover:bg-emerald-700'
+                      }
+                    : opt.accent === 'blue'
+                    ? {
+                        border: 'border-blue-300 hover:border-blue-500 hover:ring-blue-200',
+                        selectedRing: 'border-blue-500 ring-4 ring-blue-300/70 shadow-xl -translate-y-0.5 bg-blue-50/20',
+                        badge: 'bg-blue-600 text-white',
+                        unitTag: 'bg-blue-100 text-blue-800 border-blue-200',
+                        price: 'text-blue-700',
+                        btn: 'bg-blue-600 group-hover:bg-blue-700'
+                      }
+                    : {
+                        border: 'border-amber-300 hover:border-amber-500 hover:ring-amber-200',
+                        selectedRing: 'border-amber-500 ring-4 ring-amber-300/70 shadow-xl -translate-y-0.5 bg-amber-50/20',
+                        badge: 'bg-amber-600 text-white',
+                        unitTag: 'bg-amber-100 text-amber-900 border-amber-200',
+                        price: 'text-amber-700',
+                        btn: 'bg-amber-600 group-hover:bg-amber-700'
+                      };
+
+                  return (
+                    <button
+                      key={opt.tier}
+                      type="button"
+                      disabled={!hasEnoughStock}
+                      onMouseEnter={() => setPresentationModal(prev => prev ? { ...prev, selectedIndex: idx } : null)}
+                      onClick={() => handleSelectPresentationOption(opt.unitsPerPack, opt.label)}
+                      className={`group relative bg-white rounded-2xl border-2 p-3.5 flex flex-col justify-between text-left transition-all duration-150 shadow-sm ${
+                        hasEnoughStock
+                          ? `${isSelectedCard ? accentStyles.selectedRing : accentStyles.border} hover:shadow-xl hover:ring-4 hover:-translate-y-0.5 active:scale-[0.98] cursor-pointer`
+                          : 'border-slate-200 opacity-55 cursor-not-allowed grayscale'
+                      }`}
+                    >
+                      {/* Top badges: Shortcut + Units */}
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <span className={`px-2 py-0.5 rounded-lg text-xs font-mono font-black shadow-xs ${accentStyles.badge}`}>
+                          Tecla [{opt.shortcut}]
+                        </span>
+                        <span className={`px-2 py-0.5 rounded-lg text-[11px] font-mono font-extrabold border ${accentStyles.unitTag}`}>
+                          {totalUnits} {totalUnits === 1 ? 'ud' : 'uds'}
+                        </span>
+                      </div>
+
+                      {/* Imagen propia de la presentación */}
+                      <div className="w-full h-36 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-center overflow-hidden p-2 mb-3">
+                        {opt.imageUrl ? (
+                          <img
+                            src={formatImageUrl(opt.imageUrl)}
+                            alt={opt.label}
+                            className="w-full h-full object-contain group-hover:scale-105 transition-transform duration-200"
+                          />
+                        ) : (
+                          <div className="flex flex-col items-center justify-center text-slate-300 gap-1">
+                            <Package className="w-12 h-12" />
+                            <span className="text-[10px] font-sans font-bold uppercase text-slate-400">Sin foto</span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Info y Precios */}
+                      <div className="space-y-1">
+                        <div className="text-sm font-black text-slate-900 uppercase leading-tight truncate">
+                          {packCount > 1 ? `${packCount}× ` : ''}{opt.label}
+                        </div>
+                        <div className="flex items-baseline justify-between gap-1 pt-1">
+                          <span className={`text-2xl font-black font-mono leading-none ${accentStyles.price}`}>
+                            ${totalUsd.toFixed(2)}
+                          </span>
+                          <span className="text-[11px] font-mono font-bold text-slate-500">
+                            {formatBs(totalVes)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500">
+                          ${opt.unitPriceUSD.toFixed(2)} c/u {opt.unitsPerPack > 1 ? `· ${opt.unitsPerPack} uds/paq` : ''}
+                        </div>
+                      </div>
+
+                      {/* Footer action indicator */}
+                      <div className={`mt-3 w-full py-1.5 rounded-xl text-center text-xs font-black uppercase tracking-wide text-white transition-colors ${
+                        hasEnoughStock ? accentStyles.btn : 'bg-rose-500'
+                      }`}>
+                        {hasEnoughStock
+                          ? `${presentationModal.mode === 'replace' ? 'Cambiar a esta' : 'Agregar al carrito'}${isSelectedCard ? ' (Enter)' : ''}`
+                          : `Stock insuficiente (${formatStockVal(remainingStock, prod.a_granel)} disp.)`}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Footer tip */}
+              <div className="bg-white border-t border-slate-200 px-5 py-2.5 flex items-center justify-between text-[11px] text-slate-500 font-sans">
+                <span>💡 El inventario descuenta automáticamente las unidades exactas de la presentación elegida.</span>
+                <button
+                  type="button"
+                  onClick={() => { setPresentationModal(null); focusSearchInput(); }}
+                  className="text-slate-600 hover:text-slate-900 font-bold cursor-pointer"
+                >
+                  Cancelar (Esc)
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
     </div>
   );

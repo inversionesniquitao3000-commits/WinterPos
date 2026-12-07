@@ -37,8 +37,18 @@ export default function LicenciaModal({ licenseStatus, onLicenseActivated, getAp
   }, [onClose]);
 
   const isValid = licenseStatus?.isValid === true;
-  const hwid = licenseStatus?.hwid || 'CULTIVATING_HWID...';
+  const hwid = licenseStatus?.hwid || 'OBTENIENDO HWID...';
   const payload = licenseStatus?.payload;
+
+  // Si el modal se abre antes de recibir el estado de licencia del servidor, reintentar automáticamente cada 2.5s
+  useEffect(() => {
+    if (licenseStatus?.hwid) return;
+    onLicenseActivated();
+    const retryTimer = setInterval(() => {
+      onLicenseActivated();
+    }, 2500);
+    return () => clearInterval(retryTimer);
+  }, [licenseStatus?.hwid]);
 
   const handleCopyHWID = () => {
     try {

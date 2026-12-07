@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   X, CheckCircle2, CreditCard, Sparkles,
   Calendar, ShieldCheck, ArrowRight,
-  Info, AlertCircle, QrCode, RefreshCw
+  Info, AlertCircle, QrCode, RefreshCw, ExternalLink
 } from 'lucide-react';
 import { getApiBaseUrl } from '../utils';
 
@@ -53,12 +53,38 @@ export const ModalCobroCashea: React.FC<ModalCobroCasheaProps> = ({
 }) => {
   const [selectedNivel, setSelectedNivel] = useState('nivel3');
   const [customPct, setCustomPct] = useState('40');
-  const [metodoInicial, setMetodoInicial] = useState<'Efectivo$' | 'EfectivoBs' | 'TarjetaBs' | 'PagoMovil' | 'AppCashea'>('TarjetaBs');
+  const [metodoInicial, setMetodoInicial] = useState<'Efectivo$' | 'EfectivoBs' | 'TarjetaBs' | 'Biopago' | 'PagoMovil' | 'AppCashea'>('TarjetaBs');
   const [refInicial, setRefInicial] = useState('');
   const [codigoCashea, setCodigoCashea] = useState('');
   const [cedulaCliente, setCedulaCliente] = useState('');
   const [telefonoCliente, setTelefonoCliente] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [casheaLaunchedMsg, setCasheaLaunchedMsg] = useState(false);
+
+  const handleOpenCasheaMerchant = () => {
+    const merchantUrl = (localStorage.getItem('pos_cashea_merchant_url') || 'https://merchants.cashea.app').trim();
+    try {
+      if (navigator.clipboard && safeTotalUSD > 0) {
+        navigator.clipboard.writeText(safeTotalUSD.toFixed(2)).catch(() => {});
+      }
+    } catch (_) {}
+
+    // Reutiliza siempre la misma ventana nombrada para no abrir múltiples pestañas y mantener la sesión iniciada
+    const width = Math.min(1180, window.screen.availWidth - 80);
+    const height = Math.min(800, window.screen.availHeight - 80);
+    const left = Math.max(40, Math.round((window.screen.availWidth - width) / 2));
+    const top = Math.max(30, Math.round((window.screen.availHeight - height) / 2));
+    const win = window.open(
+      merchantUrl,
+      'WinterPosCasheaMerchant',
+      `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`
+    );
+    if (win) {
+      win.focus();
+    }
+    setCasheaLaunchedMsg(true);
+    setTimeout(() => setCasheaLaunchedMsg(false), 3000);
+  };
 
   // SELECCIÓN DE TASA OFICIAL BCV: DÓLAR ($) vs EURO (€)
   const [rateMode, setRateMode] = useState<'USD' | 'EUR'>('USD');
@@ -198,13 +224,24 @@ export const ModalCobroCashea: React.FC<ModalCobroCasheaProps> = ({
               <p className="text-xs text-indigo-100 font-medium">Compra ahora y paga después a cuotas</p>
             </div>
           </div>
-          <button
-            onClick={onClose}
-            className="text-white/80 hover:text-white bg-white/10 hover:bg-white/20 p-2 rounded-xl transition-all"
-            title="Cerrar modal (ESC)"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleOpenCasheaMerchant}
+              className="bg-yellow-400 hover:bg-yellow-300 text-indigo-950 font-black text-xs px-3 py-2 rounded-xl flex items-center gap-1.5 shadow-md transition-all active:scale-95 cursor-pointer"
+              title="Abrir o enfocar el portal Cashea Merchant (copia automáticamente el monto al portapapeles)"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>{casheaLaunchedMsg ? `Monto $${safeTotalUSD.toFixed(2)} copiado` : 'Abrir Cashea Merchant'}</span>
+            </button>
+            <button
+              onClick={onClose}
+              className="text-white/80 hover:text-white bg-white/10 hover:bg-white/20 p-2 rounded-xl transition-all cursor-pointer"
+              title="Cerrar modal (ESC)"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* BODY */}
@@ -343,6 +380,7 @@ export const ModalCobroCashea: React.FC<ModalCobroCasheaProps> = ({
                     className="w-full text-xs font-bold bg-white border border-emerald-300 rounded-lg p-1.5 text-slate-700 outline-none focus:ring-2 focus:ring-emerald-500"
                   >
                     <option value="TarjetaBs">Tarjeta de Débito Bs (Punto)</option>
+                    <option value="Biopago">Biopago BDV (Bs)</option>
                     <option value="PagoMovil">Pago Móvil Bs</option>
                     <option value="Efectivo$">Efectivo $ (USD)</option>
                     <option value="EfectivoBs">Efectivo Bs</option>
@@ -403,9 +441,20 @@ export const ModalCobroCashea: React.FC<ModalCobroCasheaProps> = ({
 
           {/* DATOS DE LA APROBACIÓN CASHEA */}
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-indigo-600" />
-              <span className="text-xs font-bold text-slate-800 uppercase tracking-wide">Validación de la Orden Cashea</span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-indigo-600" />
+                <span className="text-xs font-bold text-slate-800 uppercase tracking-wide">Validación de la Orden Cashea</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleOpenCasheaMerchant}
+                className="text-[11px] font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1 rounded-lg flex items-center gap-1 transition-all cursor-pointer"
+                title="Ir directo a Cashea Merchant (merchants.cashea.app)"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>Ir a Cashea Merchant</span>
+              </button>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">

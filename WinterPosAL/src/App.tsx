@@ -62,9 +62,17 @@ import {
   ShoppingBag, Package, Users, Truck,
   TrendingUp, Settings, LogOut, Globe, Cpu, History, Printer, CheckCircle2, ShieldCheck, Briefcase,
   Smartphone, QrCode, PauseCircle, Play, Palette, Sun, Moon,
-  Maximize2, Minimize2, Send, RefreshCw
+  Maximize2, Minimize2, Send, RefreshCw, CloudOff, Database
 } from 'lucide-react';
 import { printTicketReceipt, formatBs, formatUSD, getApiBaseUrl, sendTicketWhatsAppWithImage } from './utils';
+import {
+  generateClientUuid,
+  getPendingSalesQueue,
+  enqueuePendingSale,
+  removePendingSale,
+  markPendingSaleAttempt,
+  getPendingSalesCount
+} from './offlineQueue';
 
 export default function App() {
   const { showAlert } = useDialog();
@@ -76,6 +84,15 @@ export default function App() {
     window.matchMedia('(display-mode: standalone)').matches;
 
   const [isFullscreen, setIsFullscreen] = useState(() => !!document.fullscreenElement);
+  const [pendingInventoryEditProduct, setPendingInventoryEditProduct] = useState<Product | null>(null);
+  const [returnToCajaAfterInventoryEdit, setReturnToCajaAfterInventoryEdit] = useState<boolean>(false);
+
+  // Estado Offline-First y Resiliencia de Base de Datos (Auto-Sincronización)
+  const [pendingLocalSalesCount, setPendingLocalSalesCount] = useState<number>(() => getPendingSalesCount());
+  const [backendPendingTxCount, setBackendPendingTxCount] = useState<number>(0);
+  const [backendDbConnected, setBackendDbConnected] = useState<boolean>(true);
+  const [isSyncingOfflineQueue, setIsSyncingOfflineQueue] = useState<boolean>(false);
+  const isSyncingOfflineRef = useRef<boolean>(false);
 
   useEffect(() => {
     const handleFsChange = () => {
@@ -641,17 +658,43 @@ export default function App() {
   } | null>(null);
 
   const fetchLicenseStatus = async () => {
-    try {
-      const res = await fetch(getApiUrl(`/license/status?terminal=${encodeURIComponent(terminalName)}`), {
-        headers: { 'X-Terminal-ID': terminalName }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setLicenseStatus(data);
-      }
-    } catch (err) {
-      console.warn('⚠️ No se pudo consultar el estado de la licencia al servidor.');
+    const query = `/license/status?terminal=${encodeURIComponent(terminalName)}`;
+    const primaryUrl = getApiUrl(query);
+    const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    const candidateUrls = [primaryUrl];
+    if (isLocalHost) {
+      const sameOriginUrl = `/api${query}`;
+      const localUrl = `http://127.0.0.1:5000/api${query}`;
+      if (!candidateUrls.includes(sameOriginUrl)) candidateUrls.push(sameOriginUrl);
+      if (!candidateUrls.includes(localUrl)) candidateUrls.push(localUrl);
     }
+
+    for (let i = 0; i < candidateUrls.length; i++) {
+      const url = candidateUrls[i];
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 3500);
+        const res = await fetch(url, {
+          headers: { 'X-Terminal-ID': terminalName },
+          signal: ctrl.signal
+        });
+        clearTimeout(t);
+        if (res.ok) {
+          const data = await res.json();
+          setLicenseStatus(data);
+          // Si falló la IP remota guardada en localStorage pero el servidor local respondió OK, auto-restaurar modo local
+          if (i > 0 && isLocalHost && localStorage.getItem('pos_db_mode') === 'remote') {
+            console.warn('⚠️ [Red] IP remota guardada no respondió; restaurando conexión al servidor local automáticamente.');
+            localStorage.setItem('pos_db_mode', 'local');
+            setDbMode('local');
+          }
+          return;
+        }
+      } catch (_) {
+        // Probar siguiente candidato
+      }
+    }
+    console.warn('⚠️ No se pudo consultar el estado de la licencia al servidor.');
   };
 
   useEffect(() => {
@@ -787,8 +830,13 @@ export default function App() {
     precio_detalle_usd: parseFloat(p.precio_detalle_usd) || 0,
     precio_mayor_usd: parseFloat(p.precio_mayor_usd) || 0,
     precio_bulto_usd: parseFloat(p.precio_bulto_usd) || 0,
-    cantidad_mayorista: parseInt(p.cantidad_mayorista) || 12,
+    cantidad_mayorista: p.cantidad_mayorista !== undefined && p.cantidad_mayorista !== null ? Math.max(0, parseInt(p.cantidad_mayorista) || 0) : 0,
     cant_bulto: parseInt(p.cant_bulto) || 0,
+    etiqueta_mayor: typeof p.etiqueta_mayor === 'string' ? p.etiqueta_mayor : '',
+    imagen_mayor_url: typeof p.imagen_mayor_url === 'string' ? p.imagen_mayor_url : '',
+    etiqueta_bulto: typeof p.etiqueta_bulto === 'string' ? p.etiqueta_bulto : '',
+    imagen_bulto_url: typeof p.imagen_bulto_url === 'string' ? p.imagen_bulto_url : '',
+    preguntar_presentacion: !!p.preguntar_presentacion,
     ganancia_detalle: parseFloat(p.ganancia_detalle) || 0,
     ganancia_mayor: parseFloat(p.ganancia_mayor) || 0,
     ganancia_bulto: parseFloat(p.ganancia_bulto) || 0,
@@ -1028,6 +1076,12 @@ export default function App() {
         if (!res.ok) return;
         const data = await res.json();
 
+        // 0. Actualizar estado de salud de PostgreSQL y cola WAL del servidor
+        if (data.dbHealth) {
+          setBackendDbConnected(Boolean(data.dbHealth.dbConnected));
+          setBackendPendingTxCount(Number(data.dbHealth.pendingTxCount || 0));
+        }
+
         // 1. Company config updated from central server
         if (data.config) {
           console.log('[Sync] Configuración de empresa actualizada desde el servidor central.');
@@ -1068,7 +1122,16 @@ export default function App() {
                 setCajaVentasVes(cajaData.ventasVes || 0);
                 setCajaMovimientosUsd(cajaData.movimientosUsd || 0);
                 setCajaMovimientosVes(cajaData.movimientosVes || 0);
-                setShiftSales(cajaData.shiftSales || []);
+                setShiftSales(() => {
+                  const serverShift: Sale[] = cajaData.shiftSales || [];
+                  const localPending = getPendingSalesQueue()
+                    .map(entry => entry.sale)
+                    .filter(ps => !serverShift.some(ss =>
+                      (ps.client_uuid && ss.client_uuid === ps.client_uuid) ||
+                      (ps.factura_nro && ss.factura_nro === ps.factura_nro)
+                    ));
+                  return localPending.length > 0 ? [...serverShift, ...localPending] : serverShift;
+                });
                 setShiftAbonosUsd(cajaData.shiftAbonosUsd || 0);
                 setShiftEntradasUsd(cajaData.shiftEntradasUsd || 0);
                 setShiftSalidasUsd(cajaData.shiftSalidasUsd || 0);
@@ -2452,6 +2515,185 @@ export default function App() {
     });
   };
 
+  // Worker de Sincronización Offline-First (Store-and-Forward)
+  const syncPendingSalesNow = async (triggerDbRecovery = false, isManualClick = false): Promise<{
+    synced: boolean;
+    remainingLocal: number;
+    remainingServer: number;
+    dbConnected: boolean;
+  }> => {
+    if (isSyncingOfflineRef.current) {
+      return {
+        synced: getPendingSalesCount() === 0 && backendPendingTxCount === 0 && backendDbConnected,
+        remainingLocal: getPendingSalesCount(),
+        remainingServer: backendPendingTxCount,
+        dbConnected: backendDbConnected
+      };
+    }
+
+    isSyncingOfflineRef.current = true;
+    setIsSyncingOfflineQueue(true);
+    const wasDisconnected = !backendDbConnected || backendPendingTxCount > 0;
+    let currentDbConnected = backendDbConnected;
+    let currentServerPending = backendPendingTxCount;
+    let serverProcessedCount = 0;
+    let serviceAccessDenied = false;
+    let detectedPgService: string | null = null;
+
+    try {
+      // 1. Si se solicitó recuperación o la BD del servidor figura degradada/con cola WAL, disparar auto-recuperación
+      if (triggerDbRecovery || !currentDbConnected || currentServerPending > 0) {
+        try {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 10000);
+          const recRes = await fetch(getApiUrl('/system/db-recover'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: ctrl.signal
+          });
+          clearTimeout(t);
+          if (recRes.ok) {
+            const recData = await recRes.json();
+            currentDbConnected = Boolean(recData.dbConnected);
+            currentServerPending = Number(recData.pendingTxCount ?? recData.remaining ?? 0);
+            serverProcessedCount = Number(recData.processed || 0);
+            serviceAccessDenied = Boolean(recData.serviceAccessDenied);
+            detectedPgService = recData.detectedPgService || null;
+            setBackendDbConnected(currentDbConnected);
+            setBackendPendingTxCount(currentServerPending);
+          }
+        } catch (_) {
+          // Servidor temporalmente inaccesible; seguiremos reintentando en el próximo ciclo
+        }
+      }
+
+      // 2. Drenar cola local del navegador en estricto orden cronológico (idempotente vía client_uuid)
+      const queue = getPendingSalesQueue();
+      let anySynced = false;
+      for (const entry of queue) {
+        try {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 12000);
+          const res = await fetch(getApiUrl('/sales'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(entry.sale),
+            signal: ctrl.signal
+          });
+          clearTimeout(t);
+
+          if (res.ok) {
+            const saved = await res.json();
+            removePendingSale(entry.client_uuid);
+            anySynced = true;
+            if (saved?.queued) {
+              currentServerPending += 1;
+              setBackendPendingTxCount(currentServerPending);
+              setBackendDbConnected(false);
+              currentDbConnected = false;
+            } else if (saved?.factura_nro) {
+              // Actualizar la factura provisional CONT- por el correlativo definitivo de PostgreSQL
+              setSales(prev => prev.map(s =>
+                s.client_uuid === entry.client_uuid
+                  ? { ...s, id: saved.id ?? s.id, factura_nro: saved.factura_nro, offlineQueued: false }
+                  : s
+              ));
+              setShiftSales(prev => prev.map(s =>
+                s.client_uuid === entry.client_uuid
+                  ? { ...s, id: saved.id ?? s.id, factura_nro: saved.factura_nro, offlineQueued: false }
+                  : s
+              ));
+            }
+          } else if (res.status === 400) {
+            // Error permanente de validación de negocio: retirar de la cola para no bloquear las siguientes
+            removePendingSale(entry.client_uuid);
+          } else {
+            markPendingSaleAttempt(entry.client_uuid, `HTTP ${res.status}`);
+            break;
+          }
+        } catch (netErr: any) {
+          markPendingSaleAttempt(entry.client_uuid, netErr?.message || 'Error de red');
+          break;
+        }
+      }
+
+      const remainingLocal = getPendingSalesCount();
+      setPendingLocalSalesCount(remainingLocal);
+      const justRecovered = currentDbConnected && (wasDisconnected || anySynced || serverProcessedCount > 0);
+      if (justRecovered) {
+        fetchLastInvoice();
+        // Refrescar ventas y productos desde PostgreSQL para reemplazar CONT- por FAC- en vivo sin F5
+        fetch(getApiUrl('/sales'))
+          .then(r => r.ok ? r.json() : null)
+          .then(freshSales => { if (Array.isArray(freshSales)) setSales(freshSales); })
+          .catch(() => {});
+        fetch(getApiUrl('/productos'))
+          .then(r => r.ok ? r.json() : null)
+          .then(freshProds => { if (Array.isArray(freshProds)) setProducts(freshProds.map(cleanProductObject)); })
+          .catch(() => {});
+      }
+
+      if (isManualClick) {
+        const totalRem = remainingLocal + currentServerPending;
+        if (currentDbConnected && totalRem === 0) {
+          showAlert(
+            `✅ ¡Conexión con PostgreSQL restablecida!\n\nLas ventas en respaldo local fueron sincronizadas exitosamente sin duplicados.`,
+            'Base de Datos Recuperada',
+            'success'
+          );
+        } else if (!currentDbConnected && serviceAccessDenied) {
+          showAlert(
+            `⚠️ El servicio de base de datos (${detectedPgService || 'PostgreSQL'}) está detenido y Windows requiere permisos de Administrador para iniciarlo automáticamente.\n\n` +
+            `• Tus ${totalRem} venta(s) están 100% seguras en disco (pending_tx.jsonl).\n` +
+            `• En producción (instalado como servicio de Windows), el sistema lo inicia solo. Aquí en modo desarrollo, inicia "${detectedPgService || 'PostgreSQL'}" desde services.msc y todo subirá automáticamente en segundos.`,
+            'Permisos de Windows Requeridos',
+            'warning'
+          );
+        } else if (!currentDbConnected) {
+          showAlert(
+            `⏳ PostgreSQL aún no responde. Tus ${totalRem} venta(s) siguen 100% seguras en respaldo local y el sistema seguirá reintentando automáticamente cada 10 segundos.`,
+            'Reconectando con PostgreSQL...',
+            'info'
+          );
+        }
+      }
+
+      return {
+        synced: remainingLocal === 0 && currentServerPending === 0 && currentDbConnected,
+        remainingLocal,
+        remainingServer: currentServerPending,
+        dbConnected: currentDbConnected
+      };
+    } finally {
+      isSyncingOfflineRef.current = false;
+      setIsSyncingOfflineQueue(false);
+    }
+  };
+
+  useEffect(() => {
+    // Reintento automático cada 12 segundos si hay ventas en respaldo local o si la BD está recuperándose
+    const workerTimer = setInterval(() => {
+      if (getPendingSalesCount() > 0 || backendPendingTxCount > 0 || !backendDbConnected) {
+        syncPendingSalesNow(false);
+      }
+    }, 12000);
+
+    const handleOnline = () => {
+      syncPendingSalesNow(true);
+    };
+    window.addEventListener('online', handleOnline);
+
+    // Intento inmediato al montar si quedaron ventas pendientes de una sesión previa
+    if (getPendingSalesCount() > 0) {
+      setTimeout(() => syncPendingSalesNow(true), 2500);
+    }
+
+    return () => {
+      clearInterval(workerTimer);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [backendPendingTxCount, backendDbConnected]);
+
   const handleRegisterSale = async (sale: {
     factura_nro: string;
     client: Client;
@@ -2465,40 +2707,85 @@ export default function App() {
     vueltoVES: number;
   }) => {
     const isDev = sale.factura_nro.startsWith('DEV-');
+    const clientUuid = generateClientUuid();
+    const provisionalFactura = isDev
+      ? sale.factura_nro
+      : (sale.factura_nro && sale.factura_nro.startsWith('CONT-')
+        ? sale.factura_nro
+        : `CONT-${String(Date.now()).slice(-6)}`);
 
-    const tempSaleObj: Sale = {
+    const tempSaleObj: Sale & { client_uuid: string } = {
       ...sale,
+      factura_nro: sale.factura_nro || provisionalFactura,
       fecha: getLocalISODateString(),
       usuario: currentUser?.nombre || 'SISTEMA',
-      terminal: terminalName
+      terminal: terminalName,
+      client_uuid: clientUuid
     };
 
-    // 1. Send to server FIRST — server returns the definitive factura_nro from seq_factura
-    let saved: any;
+    // 1. PERSISTENCIA LOCAL PRIMERO (Offline-First): resguardar en localStorage antes de intentar enviar al backend
+    enqueuePendingSale({ ...tempSaleObj, factura_nro: provisionalFactura, offlineQueued: true });
+    setPendingLocalSalesCount(getPendingSalesCount());
+
+    // 2. Intentar envío inmediato al backend (con timeout de 12s para nunca congelar la caja)
+    let saved: any = null;
+    let stayedInLocalContingency = false;
     try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12000);
       const res = await fetch(getApiUrl('/sales'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(tempSaleObj)
+        body: JSON.stringify(tempSaleObj),
+        signal: controller.signal
       });
+      clearTimeout(timeoutId);
 
-      if (!res.ok) {
+      if (res.ok) {
+        saved = await res.json();
+        // Confirmada por PostgreSQL (200) o resguardada en WAL disco del servidor (202): eliminar de cola del navegador
+        removePendingSale(clientUuid);
+        setPendingLocalSalesCount(getPendingSalesCount());
+        if (saved?.queued) {
+          setBackendDbConnected(false);
+          setBackendPendingTxCount(prev => prev + 1);
+        } else {
+          setBackendDbConnected(true);
+        }
+      } else {
         const errData = await res.json().catch(() => ({}));
         const errMsg = errData.error || `Error HTTP ${res.status} al guardar la venta en el servidor.`;
-        console.error('❌ Error al registrar venta en servidor:', errMsg);
-        throw new Error(errMsg);
+        // Si es error de validación de negocio (HTTP 400, ej: Crédito insuficiente), cancelar y avisar al cajero
+        if (res.status === 400 || errData.validationError) {
+          removePendingSale(clientUuid);
+          setPendingLocalSalesCount(getPendingSalesCount());
+          console.error('❌ Validación rechazada por servidor:', errMsg);
+          throw new Error(errMsg);
+        }
+        // Error 5xx / timeout de servidor o BD: dejar en cola local de contingencia sin bloquear al cajero
+        markPendingSaleAttempt(clientUuid, errMsg);
+        stayedInLocalContingency = true;
+        setBackendDbConnected(false);
+        console.warn('⚠️ [Contingencia] Servidor respondió con error temporal. Venta resguardada en localStorage:', errMsg);
       }
-
-      saved = await res.json();
     } catch (err: any) {
-      console.error('❌ Fallo de red/servidor al registrar venta:', err.message);
-      throw err;
+      // Si fue un error de validación lanzado arriba, propagarlo al cajero
+      if (err?.message && (err.message.includes('Crédito insuficiente') || err.message.includes('No se puede otorgar crédito'))) {
+        throw err;
+      }
+      // Caída de red / servidor Node apagado / timeout: dejar a salvo en localStorage y permitir imprimir ticket
+      markPendingSaleAttempt(clientUuid, err?.message || 'Sin conexión');
+      stayedInLocalContingency = true;
+      setBackendDbConnected(false);
+      console.warn('⚠️ [Contingencia] Sin conexión al servidor. Venta resguardada en cola local para subida automática:', err?.message || err);
     }
 
     const confirmedSale: Sale = {
       ...tempSaleObj,
-      factura_nro: (saved && saved.factura_nro) ? saved.factura_nro : tempSaleObj.factura_nro,
-      id: saved?.id ?? tempSaleObj.id
+      factura_nro: (saved && saved.factura_nro) ? saved.factura_nro : provisionalFactura,
+      id: saved?.id ?? Date.now(),
+      client_uuid: clientUuid,
+      offlineQueued: stayedInLocalContingency || Boolean(saved?.queued)
     };
 
     // 2. ONLY ONCE SERVER CONFIRMED: Update local inventory and Kardex
@@ -3328,8 +3615,30 @@ export default function App() {
           </button>
         )}
 
-        {/* Action Buttons: Theme Selector + Mobile View & QR Connector */}
+        {/* Action Buttons: Offline Sync Pill + Theme Selector + Mobile View & QR Connector */}
         <div className="flex items-center gap-1.5 ml-auto">
+          {(pendingLocalSalesCount > 0 || backendPendingTxCount > 0 || !backendDbConnected) && (
+            <button
+              type="button"
+              onClick={() => syncPendingSalesNow(true, true)}
+              disabled={isSyncingOfflineQueue}
+              className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/50 shadow-xs transition-all active:scale-95 cursor-pointer flex items-center gap-1.5 text-xs font-bold font-sans animate-pulse"
+              title="Respaldo de contingencia activo. El sistema reconectará y sincronizará automáticamente con PostgreSQL. Clic para reintentar ahora."
+            >
+              {isSyncingOfflineQueue ? (
+                <RefreshCw className="w-3.5 h-3.5 text-amber-300 animate-spin" />
+              ) : !backendDbConnected ? (
+                <CloudOff className="w-3.5 h-3.5 text-amber-300" />
+              ) : (
+                <Database className="w-3.5 h-3.5 text-amber-300" />
+              )}
+              <span>
+                {pendingLocalSalesCount + backendPendingTxCount > 0
+                  ? `Respaldo local (${pendingLocalSalesCount + backendPendingTxCount})`
+                  : 'Reconectando BD...'}
+              </span>
+            </button>
+          )}
           {/* Botón Selector de Paleta / Modo Claro-Oscuro */}
           <button
             type="button"
@@ -3443,6 +3752,12 @@ export default function App() {
                 nextInvoiceNumber={lastInvoiceInfo.next}
                 lastInvoiceNumber={lastInvoiceInfo.last}
                 onLogout={handleLogout}
+                onEnsureOfflineSynced={() => syncPendingSalesNow(true)}
+                onOpenFullProductEditor={(prod) => {
+                  setPendingInventoryEditProduct(prod);
+                  setReturnToCajaAfterInventoryEdit(true);
+                  setActiveTab('inventario');
+                }}
               />
             </ErrorBoundary>
           )}
@@ -3471,6 +3786,14 @@ export default function App() {
                   onDeleteProduct={handleDeleteProduct}
                   onUpdateProduct={handleUpdateProduct}
                   onUpdateProductStockBulk={handleUpdateProductStockBulk}
+                  externalEditProduct={pendingInventoryEditProduct}
+                  onConsumeExternalEdit={() => setPendingInventoryEditProduct(null)}
+                  onExternalEditClosed={() => {
+                    if (returnToCajaAfterInventoryEdit) {
+                      setReturnToCajaAfterInventoryEdit(false);
+                      setActiveTab('caja');
+                    }
+                  }}
                 />
               </ErrorBoundary>
             )}

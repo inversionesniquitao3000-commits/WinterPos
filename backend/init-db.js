@@ -12,25 +12,56 @@ dotenv.config();
 
 const { Client } = pg;
 
-// Auto start PostgreSQL Windows Service if stopped
-function startPostgresWindowsService() {
-  if (process.platform === 'win32') {
-    const services = [
-      'postgresql-x64-17',
-      'postgresql-x64-16',
-      'postgresql-x64-15',
-      'postgresql-x64-14',
-      'postgresql-x64-13',
-      'postgresql'
-    ];
-    for (const svc of services) {
-      try {
-        execSync(`net start "${svc}"`, { stdio: 'ignore' });
-      } catch (e) {
-        // Ignore errors if service is already running or doesn't exist
+// Auto start PostgreSQL Windows Service if stopped (silent, zero CMD windows)
+export function startPostgresWindowsService() {
+  if (process.platform !== 'win32') {
+    return { started: false, accessDenied: false, serviceName: null };
+  }
+  const isSecondary = (process.env.DB_HOST && process.env.DB_HOST !== 'localhost' && process.env.DB_HOST !== '127.0.0.1') || process.env.IS_SECONDARY_TERMINAL === 'true';
+  if (isSecondary) {
+    return { started: false, accessDenied: false, serviceName: null };
+  }
+
+  const services = [
+    'postgresql-x64-19',
+    'postgresql-x64-18',
+    'postgresql-x64-17',
+    'postgresql-x64-16',
+    'postgresql-x64-15',
+    'postgresql-x64-14',
+    'postgresql-x64-13',
+    'postgresql'
+  ];
+
+  let accessDenied = false;
+  let detectedService = null;
+
+  for (const svc of services) {
+    try {
+      const qOut = execSync(`sc query "${svc}"`, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 4000 }).toString();
+      if (qOut.includes('SERVICE_NAME')) {
+        detectedService = svc;
+        if (qOut.includes('RUNNING')) {
+          return { started: true, accessDenied: false, serviceName: svc };
+        }
+        try {
+          execSync(`net start "${svc}"`, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 15000 });
+          console.log(`✅ [Auto-Recuperación] Servicio Windows "${svc}" iniciado correctamente.`);
+          return { started: true, accessDenied: false, serviceName: svc };
+        } catch (startErr) {
+          const outText = `${startErr.stderr || ''} ${startErr.stdout || ''} ${startErr.message || ''}`.toLowerCase();
+          if (outText.includes('5') || outText.includes('acceso denegado') || outText.includes('access is denied')) {
+            accessDenied = true;
+          }
+        }
+        break;
       }
+    } catch (_) {
+      // Service does not exist with this name, try next version
     }
   }
+
+  return { started: false, accessDenied, serviceName: detectedService };
 }
 
 async function sleep(ms) {
@@ -54,6 +85,7 @@ export async function initDatabase() {
     host: dbHost,
     port: dbPort,
     database: 'postgres',
+    connectionTimeoutMillis: 6000
   };
 
   // Retry connecting to postgres DB up to 5 times (waiting 2 seconds between attempts)
@@ -100,6 +132,7 @@ export async function initDatabase() {
     host: dbHost,
     port: dbPort,
     database: dbName,
+    connectionTimeoutMillis: 6000
   };
 
   const clientTarget = new Client(configTarget);

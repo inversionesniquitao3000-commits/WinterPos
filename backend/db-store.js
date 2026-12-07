@@ -3,7 +3,8 @@ import path from 'path';
 import pg from 'pg';
 import dotenv from 'dotenv';
 import { fileURLToPath } from 'url';
-import { initDatabase } from './init-db.js';
+import crypto from 'crypto';
+import { initDatabase, startPostgresWindowsService } from './init-db.js';
 import {
   mockUsers, mockProducts, mockClients, mockTasaHistory, mockConfig
 } from './mockData.js';
@@ -68,32 +69,220 @@ function getLocalISODateString(d = new Date()) {
 
 let usePostgres = false;
 let pool = null;
+let schemaMigrated = false;
 
 const sysTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Caracas';
+const isSecondaryTerminalDb = (process.env.DB_HOST && process.env.DB_HOST !== 'localhost' && process.env.DB_HOST !== '127.0.0.1') || process.env.IS_SECONDARY_TERMINAL === 'true';
+const isPostgresConfigured = true; // WinterPos siempre opera con PostgreSQL como motor central
 
-// Initialize PostgreSQL connection pool
-try {
-  // First ensure DB service is running and schema tables exist
-  await initDatabase();
+// =========================================================================
+// MOTOR DE RESILIENCIA, AUTO-RECUPERACIÓN POSTGRESQL Y COLA WAL (JSONL)
+// =========================================================================
+const PENDING_TX_FILE = path.join(DATA_DIR, 'pending_tx.jsonl');
+const PENDING_TX_DEADLETTER_FILE = path.join(DATA_DIR, 'pending_tx_deadletter.jsonl');
 
-  pool = new Pool({
-    user: process.env.DB_USER || 'postgres',
-    password: String(process.env.DB_PASSWORD || 'postgres'),
-    host: process.env.DB_HOST || 'localhost',
-    port: parseInt(process.env.DB_PORT || '5432'),
-    database: process.env.DB_DATABASE || 'Winter',
-    max: 50,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000,
-    statement_timeout: 30000
-  });
+const pgHealth = {
+  connected: false,
+  reconnecting: false,
+  flushingQueue: false,
+  consecutiveFailures: 0,
+  lastError: null,
+  lastCheckAt: null,
+  lastRecoveredAt: null,
+  lastServiceStartAttemptAt: 0,
+  serviceAccessDenied: false,
+  detectedPgService: null
+};
 
-  process.env.PGTZ = sysTimeZone;
+export function isPgConnectionError(err) {
+  if (!err) return false;
+  // Node.js v20+ lanza AggregateError al intentar conectar a ::1 y 127.0.0.1 cuando PostgreSQL está detenido
+  if (err.name === 'AggregateError' || Array.isArray(err.errors)) {
+    if (Array.isArray(err.errors) && err.errors.length > 0) {
+      if (err.errors.some(sub => isPgConnectionError(sub))) return true;
+    }
+    return true;
+  }
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err).toLowerCase();
+  const connCodes = new Set([
+    'ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH',
+    '57P01', '57P02', '57P03', // admin_shutdown, crash_shutdown, cannot_connect_now
+    '08000', '08001', '08003', '08004', '08006', '08007', '08P01', // connection exceptions
+    '53300', '53400' // too_many_connections / configuration_limit_exceeded
+  ]);
+  if (connCodes.has(code)) return true;
+  if (
+    msg.includes('connection timeout') ||
+    msg.includes('timeout expired') ||
+    msg.includes('connection terminated') ||
+    msg.includes('terminating connection') ||
+    msg.includes('the database system is starting up') ||
+    msg.includes('the database system is shutting down') ||
+    msg.includes('connect econnrefused') ||
+    msg.includes('socket hang up') ||
+    msg.includes('server closed the connection unexpectedly') ||
+    msg.includes('cannot use a pool after calling end') ||
+    msg.includes('client has encountered a connection error') ||
+    msg.includes('query read timeout')
+  ) {
+    return true;
+  }
+  return false;
+}
 
-  const client = await pool.connect();
-  await client.query(`SET TIME ZONE '${sysTimeZone}'`).catch(() => { });
-  console.log(`✅ Base de datos central PostgreSQL conectada (Zona Horaria: ${sysTimeZone}).`);
-  usePostgres = true;
+function extractReadablePgError(err) {
+  if (!err) return 'Conexión perdida con PostgreSQL';
+  if (Array.isArray(err.errors) && err.errors.length > 0) {
+    const first = err.errors.find(e => e && (e.message || e.code)) || err.errors[0];
+    return first.message || first.code || 'PostgreSQL detenido o sin respuesta (ECONNREFUSED)';
+  }
+  return err.message || err.code || String(err);
+}
+
+function markPostgresDegraded(err) {
+  pgHealth.connected = false;
+  pgHealth.consecutiveFailures += 1;
+  pgHealth.lastError = extractReadablePgError(err);
+  pgHealth.lastCheckAt = new Date().toISOString();
+}
+
+function readPendingTxEntries() {
+  try {
+    if (!fs.existsSync(PENDING_TX_FILE)) return [];
+    const raw = fs.readFileSync(PENDING_TX_FILE, 'utf8');
+    if (!raw.trim()) return [];
+    const lines = raw.split(/\r?\n/).filter(l => l.trim().length > 0);
+    const entries = [];
+    for (const line of lines) {
+      try {
+        entries.push(JSON.parse(line));
+      } catch (_) {
+        // Ignorar línea corrupta parcial si hubo corte de energía exacto en escritura
+      }
+    }
+    return entries;
+  } catch (err) {
+    console.error('[WAL] Error leyendo pending_tx.jsonl:', err.message);
+    return [];
+  }
+}
+
+function writePendingTxEntriesAtomic(entries) {
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmpFile = `${PENDING_TX_FILE}.tmp`;
+    const body = entries.length > 0 ? entries.map(e => JSON.stringify(e)).join('\n') + '\n' : '';
+    fs.writeFileSync(tmpFile, body, 'utf8');
+    fs.renameSync(tmpFile, PENDING_TX_FILE);
+  } catch (err) {
+    console.error('[WAL] Error actualizando pending_tx.jsonl:', err.message);
+  }
+}
+
+function appendDeadLetterTx(entry, reason) {
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.appendFileSync(
+      PENDING_TX_DEADLETTER_FILE,
+      JSON.stringify({ ...entry, deadLetterReason: reason, failedAt: new Date().toISOString() }) + '\n',
+      'utf8'
+    );
+  } catch (_) {}
+}
+
+export function getPendingTxCount() {
+  return readPendingTxEntries().length;
+}
+
+export function enqueuePendingTx(type, payload) {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  const existing = readPendingTxEntries();
+  const clientUuid = (payload && (payload.client_uuid || payload.clientUuid))
+    ? String(payload.client_uuid || payload.clientUuid).trim()
+    : crypto.randomUUID();
+
+  // Deduplicación en la propia cola en disco por client_uuid
+  const alreadyQueued = existing.find(e => e.type === type && e.client_uuid === clientUuid);
+  if (alreadyQueued) {
+    console.log(`🛡️ [WAL] Transacción ${type} (${clientUuid}) ya estaba resguardada en pending_tx.jsonl.`);
+    return alreadyQueued.responsePreview || { ...payload, client_uuid: clientUuid, queued: true, offlineQueued: true };
+  }
+
+  let responsePreview = { ...payload, client_uuid: clientUuid, queued: true, offlineQueued: true };
+  if (type === 'sale') {
+    const provisionalFac = (payload.factura_nro && (payload.factura_nro.startsWith('DEV-') || payload.factura_nro.startsWith('CONT-')))
+      ? payload.factura_nro
+      : `CONT-${String(Date.now()).slice(-6)}`;
+    const saleTimestamp = payload.fecha || getLocalISODateString();
+    payload = { ...payload, client_uuid: clientUuid, fecha: saleTimestamp };
+    responsePreview = {
+      ...payload,
+      id: Date.now(),
+      factura_nro: provisionalFac,
+      client_uuid: clientUuid,
+      fecha: saleTimestamp,
+      queued: true,
+      offlineQueued: true
+    };
+  }
+
+  const entry = {
+    txId: crypto.randomUUID(),
+    client_uuid: clientUuid,
+    type,
+    enqueuedAt: new Date().toISOString(),
+    payload,
+    responsePreview
+  };
+
+  fs.appendFileSync(PENDING_TX_FILE, JSON.stringify(entry) + '\n', 'utf8');
+  console.warn(`💾 [WAL Contingencia] Transacción "${type}" (${clientUuid}) guardada en disco (pending_tx.jsonl). Total en cola: ${existing.length + 1}`);
+  return responsePreview;
+}
+
+export function getDbResilienceStatus() {
+  return {
+    usePostgres,
+    dbConnected: Boolean(usePostgres && pgHealth.connected),
+    reconnecting: pgHealth.reconnecting,
+    flushingQueue: pgHealth.flushingQueue,
+    pendingTxCount: getPendingTxCount(),
+    consecutiveFailures: pgHealth.consecutiveFailures,
+    lastError: pgHealth.lastError,
+    lastCheckAt: pgHealth.lastCheckAt,
+    lastRecoveredAt: pgHealth.lastRecoveredAt,
+    serviceAccessDenied: pgHealth.serviceAccessDenied,
+    detectedPgService: pgHealth.detectedPgService
+  };
+}
+
+function createPgPoolIfNeeded() {
+  if (!pool) {
+    pool = new Pool({
+      user: process.env.DB_USER || 'postgres',
+      password: String(process.env.DB_PASSWORD || 'postgres'),
+      host: process.env.DB_HOST || 'localhost',
+      port: parseInt(process.env.DB_PORT || '5432'),
+      database: process.env.DB_DATABASE || 'Winter',
+      max: 50,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+      statement_timeout: 30000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000
+    });
+
+    // Proteger Node.js contra caídas por desconexión inesperada de PostgreSQL
+    pool.on('error', (err) => {
+      console.error('⚠️ [PostgreSQL Pool] Conexión inactiva perdida (auto-recuperación activada):', err.message);
+      markPostgresDegraded(err);
+    });
+  }
+  return pool;
+}
+
+async function runSchemaMigrationsOnClient(client) {
 
   // Auto-adjust existing UTC timestamps created that were shifted ahead of local machine time
   try {
@@ -205,6 +394,8 @@ try {
     ALTER TABLE IF EXISTS Ventas ADD COLUMN IF NOT EXISTS iva_usd NUMERIC DEFAULT 0;
     ALTER TABLE IF EXISTS Ventas ADD COLUMN IF NOT EXISTS exento_usd NUMERIC DEFAULT 0;
     ALTER TABLE IF EXISTS Ventas ADD COLUMN IF NOT EXISTS igtf_usd NUMERIC DEFAULT 0;
+    ALTER TABLE IF EXISTS Ventas ADD COLUMN IF NOT EXISTS client_uuid VARCHAR(64);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ventas_client_uuid_unique ON Ventas(client_uuid) WHERE client_uuid IS NOT NULL;
     ALTER TABLE IF EXISTS Pagos_Venta ADD COLUMN IF NOT EXISTS monto_vuelto_usd NUMERIC DEFAULT 0;
     ALTER TABLE IF EXISTS Pagos_Venta ADD COLUMN IF NOT EXISTS monto_vuelto_ves NUMERIC DEFAULT 0;
     ALTER TABLE IF EXISTS Movimientos_Caja ADD COLUMN IF NOT EXISTS estacion_nombre VARCHAR(50) DEFAULT 'CAJA_PRINCIPAL';
@@ -222,6 +413,12 @@ try {
     ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS fecha_vencimiento VARCHAR(50);
     ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS estado VARCHAR(10) DEFAULT 'Activo';
     ALTER TABLE IF EXISTS Productos ALTER COLUMN imagen_url TYPE TEXT;
+    ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS etiqueta_mayor VARCHAR(60);
+    ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS imagen_mayor_url TEXT;
+    ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS etiqueta_bulto VARCHAR(60);
+    ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS imagen_bulto_url TEXT;
+    ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS preguntar_presentacion BOOLEAN DEFAULT FALSE;
+    ALTER TABLE IF EXISTS Productos ALTER COLUMN preguntar_presentacion SET DEFAULT FALSE;
     ALTER TABLE IF EXISTS Configuracion_Empresa ADD COLUMN IF NOT EXISTS permitir_multisesion BOOLEAN DEFAULT TRUE;
     CREATE TABLE IF NOT EXISTS Gastos_Operativos (
       id SERIAL PRIMARY KEY,
@@ -529,15 +726,205 @@ try {
     console.warn('⚠️ No se pudo sincronizar master_pass:', mpErr.message);
   }
 
-  client.release();
-
-  // Automatically populate PostgreSQL with sales, closures and transactions if Ventas table is empty
-  await syncJsonBackupsToPostgresIfEmpty();
-} catch (err) {
-  console.warn('⚠️ No se pudo conectar a PostgreSQL. Usando almacenamiento JSON local centralizado en el servidor.');
-  console.warn('Detalle del error:', err.message);
-  usePostgres = false;
+  schemaMigrated = true;
 }
+
+export async function connectAndInitializePostgres(options = {}) {
+  const { tryStartService = false } = options;
+  if (pgHealth.reconnecting) return Boolean(usePostgres && pgHealth.connected);
+  pgHealth.reconnecting = true;
+  let client = null;
+  try {
+    if (tryStartService && !isSecondaryTerminalDb) {
+      const now = Date.now();
+      const forceNow = Boolean(options.forceStartService);
+      if (forceNow || now - pgHealth.lastServiceStartAttemptAt > 20000) {
+        pgHealth.lastServiceStartAttemptAt = now;
+        const svcRes = startPostgresWindowsService();
+        if (svcRes && typeof svcRes === 'object') {
+          pgHealth.serviceAccessDenied = Boolean(svcRes.accessDenied);
+          if (svcRes.serviceName) pgHealth.detectedPgService = svcRes.serviceName;
+        }
+      }
+    }
+
+    if (!schemaMigrated) {
+      await initDatabase();
+    }
+
+    createPgPoolIfNeeded();
+    process.env.PGTZ = sysTimeZone;
+
+    client = await pool.connect();
+    await client.query(`SET TIME ZONE '${sysTimeZone}'`).catch(() => { });
+
+    if (!schemaMigrated) {
+      console.log(`✅ Base de datos central PostgreSQL conectada (Zona Horaria: ${sysTimeZone}).`);
+      usePostgres = true;
+      await runSchemaMigrationsOnClient(client);
+    } else {
+      await client.query('SELECT 1');
+    }
+
+    const wasOffline = !pgHealth.connected || !usePostgres;
+    usePostgres = true;
+    pgHealth.connected = true;
+    pgHealth.consecutiveFailures = 0;
+    pgHealth.lastError = null;
+    pgHealth.serviceAccessDenied = false;
+    pgHealth.lastCheckAt = new Date().toISOString();
+
+    if (wasOffline) {
+      pgHealth.lastRecoveredAt = new Date().toISOString();
+      console.log('✅ [Auto-Recuperación] Conexión con PostgreSQL restablecida y operativa.');
+    }
+
+    client.release();
+    client = null;
+
+    // Automatically populate PostgreSQL with sales, closures and transactions if Ventas table is empty
+    await syncJsonBackupsToPostgresIfEmpty();
+
+    // Drenar automáticamente cualquier transacción pendiente en pending_tx.jsonl
+    if (getPendingTxCount() > 0) {
+      setTimeout(() => {
+        flushPendingTransactions().catch(() => {});
+      }, 300);
+    }
+
+    return true;
+  } catch (err) {
+    if (client) {
+      try { client.release(true); } catch (_) {}
+    }
+    markPostgresDegraded(err);
+    if (!schemaMigrated) {
+      console.warn('⚠️ No se pudo conectar a PostgreSQL al iniciar. Activado modo Contingencia + Watchdog de auto-recuperación.');
+      console.warn('Detalle del error:', err.message);
+      usePostgres = false;
+    } else {
+      console.warn('⚠️ [Auto-Recuperación] PostgreSQL aún no responde:', err.message);
+    }
+    return false;
+  } finally {
+    pgHealth.reconnecting = false;
+  }
+}
+
+export async function flushPendingTransactions() {
+  if (pgHealth.flushingQueue) return { processed: 0, remaining: getPendingTxCount() };
+  if (!usePostgres || !pgHealth.connected || !pool) {
+    return { processed: 0, remaining: getPendingTxCount() };
+  }
+
+  const entries = readPendingTxEntries();
+  if (entries.length === 0) return { processed: 0, remaining: 0 };
+
+  pgHealth.flushingQueue = true;
+  let processed = 0;
+  const remaining = [];
+
+  console.log(`🔄 [WAL Sync] Iniciando sincronización automática de ${entries.length} transacción(es) pendiente(s) hacia PostgreSQL...`);
+
+  try {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      try {
+        if (entry.type === 'sale') {
+          await saveSale({ ...entry.payload, client_uuid: entry.client_uuid, _fromWalFlush: true });
+        } else if (entry.type === 'caja_mov') {
+          const p = entry.payload;
+          await registrarCajaMovimiento(
+            p.tipo, p.descripcion, p.usd, p.ves, p.terminal,
+            p.usuarioId, p.usuarioNombre, p.metodoPago, p.comisionVes, p.comisionUsd,
+            { _fromWalFlush: true }
+          );
+        } else if (entry.type === 'cierre') {
+          await cerrarCaja({ ...entry.payload, _fromWalFlush: true });
+        }
+        processed++;
+      } catch (txErr) {
+        if (isPgConnectionError(txErr)) {
+          // Si PostgreSQL volvió a caer a mitad del drenado, preservar esta y todas las siguientes en orden
+          markPostgresDegraded(txErr);
+          remaining.push(...entries.slice(i));
+          console.warn(`⚠️ [WAL Sync] PostgreSQL se desconectó durante el drenado. Se preservan ${remaining.length} transacciones.`);
+          break;
+        } else {
+          // Error permanente de validación/datos: mover a deadletter para no trancar la cola
+          console.error(`❌ [WAL Sync] Transacción ${entry.txId} (${entry.type}) falló permanentemente: ${txErr.message}. Movida a pending_tx_deadletter.jsonl.`);
+          appendDeadLetterTx(entry, txErr.message);
+        }
+      }
+    }
+
+    writePendingTxEntriesAtomic(remaining);
+    if (processed > 0) {
+      console.log(`✅ [WAL Sync] Sincronizadas ${processed} transacción(es) a PostgreSQL. Pendientes restantes: ${remaining.length}.`);
+    }
+    return { processed, remaining: remaining.length };
+  } finally {
+    pgHealth.flushingQueue = false;
+  }
+}
+
+export async function forceReconnectPostgres() {
+  const ok = await connectAndInitializePostgres({ tryStartService: true, forceStartService: true });
+  let flushRes = { processed: 0, remaining: getPendingTxCount() };
+  if (ok && flushRes.remaining > 0) {
+    flushRes = await flushPendingTransactions();
+  }
+  return {
+    ...getDbResilienceStatus(),
+    processed: flushRes.processed,
+    remaining: flushRes.remaining
+  };
+}
+
+let pgWatchdogTimer = null;
+let watchdogTickCounter = 0;
+
+export function startPostgresWatchdog() {
+  if (pgWatchdogTimer) return;
+  pgWatchdogTimer = setInterval(async () => {
+    watchdogTickCounter++;
+    try {
+      // 1. Si PostgreSQL figura caído o nunca logró conectar al inicio -> intentar auto-recuperación
+      if (!usePostgres || !pgHealth.connected) {
+        const shouldTryStartSvc = !isSecondaryTerminalDb && pgHealth.consecutiveFailures >= 1;
+        await connectAndInitializePostgres({ tryStartService: shouldTryStartSvc });
+        return;
+      }
+
+      // 2. Si está conectado pero quedaron transacciones en pending_tx.jsonl -> drenarlas automáticamente
+      if (getPendingTxCount() > 0 && !pgHealth.flushingQueue) {
+        await flushPendingTransactions();
+        return;
+      }
+
+      // 3. Heartbeat ligero cada 30 segundos (cada 3 ticks de 10s) para detectar caídas silenciosas
+      if (watchdogTickCounter % 3 === 0 && pool) {
+        try {
+          await pool.query('SELECT 1');
+          pgHealth.connected = true;
+          pgHealth.consecutiveFailures = 0;
+          pgHealth.lastCheckAt = new Date().toISOString();
+        } catch (pingErr) {
+          if (isPgConnectionError(pingErr)) {
+            console.warn('⚠️ [Watchdog PG] Latido fallido, activando auto-recuperación:', pingErr.message);
+            markPostgresDegraded(pingErr);
+          }
+        }
+      }
+    } catch (_) {
+      // Watchdog nunca debe romper el event loop
+    }
+  }, 10000);
+}
+
+// Arranque inicial + activación permanente del Watchdog de auto-recuperación
+await connectAndInitializePostgres({ tryStartService: false });
+startPostgresWatchdog();
 
 // Helper functions for JSON database fallback
 function getJsonPath(filename) {
@@ -1161,6 +1548,11 @@ export async function getProducts() {
           fijar_margen: !!r.fijar_margen,
           exento_impuesto: !!r.exento_impuesto,
           imagen_url: r.imagen_url || '',
+          etiqueta_mayor: r.etiqueta_mayor || '',
+          imagen_mayor_url: r.imagen_mayor_url || '',
+          etiqueta_bulto: r.etiqueta_bulto || '',
+          imagen_bulto_url: r.imagen_bulto_url || '',
+          preguntar_presentacion: !!r.preguntar_presentacion,
           estado: r.estado || 'Activo',
           a_granel: !!r.a_granel,
           es_combo: isCombo,
@@ -1208,11 +1600,11 @@ export async function saveProduct(p) {
       const esComboVal = !!p.es_combo;
 
       const res = await pool.query(
-        `INSERT INTO Productos (codigo_barras_clave, descripcion, categoria, stock_actual, stock_minimo, precio_costo_usd, precio_detalle_usd, precio_mayor_usd, precio_bulto_usd, cantidad_mayorista, cant_bulto, ganancia_detalle, ganancia_mayor, ganancia_bulto, fijar_margen, exento_impuesto, imagen_url, estado, a_granel, fecha_vencimiento, porcentaje_impuesto, es_combo)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) RETURNING id`,
-        [p.barcode, p.description, p.category, stockActual, stockMinimo, parseFloat(p.precio_costo_usd) || 0, parseFloat(p.precio_detalle_usd) || 0, parseFloat(p.precio_mayor_usd) || 0, parseFloat(p.precio_bulto_usd) || 0, cantMayorista, parseInt(p.cant_bulto) || 0, parseFloat(p.ganancia_detalle) || 0, parseFloat(p.ganancia_mayor) || 0, parseFloat(p.ganancia_bulto) || 0, !!p.fijar_margen, p.exento_impuesto, p.imagen_url, p.estado || 'Activo', p.a_granel || false, p.fecha_vencimiento || null, p.porcentaje_impuesto || 0, esComboVal]
+        `INSERT INTO Productos (codigo_barras_clave, descripcion, categoria, stock_actual, stock_minimo, precio_costo_usd, precio_detalle_usd, precio_mayor_usd, precio_bulto_usd, cantidad_mayorista, cant_bulto, ganancia_detalle, ganancia_mayor, ganancia_bulto, fijar_margen, exento_impuesto, imagen_url, estado, a_granel, fecha_vencimiento, porcentaje_impuesto, es_combo, etiqueta_mayor, imagen_mayor_url, etiqueta_bulto, imagen_bulto_url, preguntar_presentacion)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) RETURNING id`,
+        [p.barcode, p.description, p.category, stockActual, stockMinimo, parseFloat(p.precio_costo_usd) || 0, parseFloat(p.precio_detalle_usd) || 0, parseFloat(p.precio_mayor_usd) || 0, parseFloat(p.precio_bulto_usd) || 0, cantMayorista, parseInt(p.cant_bulto) || 0, parseFloat(p.ganancia_detalle) || 0, parseFloat(p.ganancia_mayor) || 0, parseFloat(p.ganancia_bulto) || 0, !!p.fijar_margen, p.exento_impuesto, p.imagen_url, p.estado || 'Activo', p.a_granel || false, p.fecha_vencimiento || null, p.porcentaje_impuesto || 0, esComboVal, (p.etiqueta_mayor || '').trim(), p.imagen_mayor_url || '', (p.etiqueta_bulto || '').trim(), p.imagen_bulto_url || '', !!p.preguntar_presentacion]
       );
-      return { ...p, id: res.rows[0].id, stock_actual: stockActual, stock_minimo: stockMinimo, cantidad_mayorista: cantMayorista, es_combo: esComboVal };
+      return { ...p, id: res.rows[0].id, stock_actual: stockActual, stock_minimo: stockMinimo, cantidad_mayorista: cantMayorista, es_combo: esComboVal, etiqueta_mayor: (p.etiqueta_mayor || '').trim(), imagen_mayor_url: p.imagen_mayor_url || '', etiqueta_bulto: (p.etiqueta_bulto || '').trim(), imagen_bulto_url: p.imagen_bulto_url || '', preguntar_presentacion: !!p.preguntar_presentacion };
     } catch (err) {
       console.error('Error en saveProduct (Postgres):', err.message);
       throw err;
@@ -1240,9 +1632,10 @@ export async function updateProduct(p) {
     try {
       const res = await pool.query(
         `UPDATE Productos 
-         SET codigo_barras_clave = $1, descripcion = $2, categoria = $3, stock_minimo = $4, precio_costo_usd = $5, precio_detalle_usd = $6, precio_mayor_usd = $7, precio_bulto_usd = $8, cantidad_mayorista = $9, cant_bulto = $10, ganancia_detalle = $11, ganancia_mayor = $12, ganancia_bulto = $13, fijar_margen = $14, exento_impuesto = $15, imagen_url = $16, estado = $17, a_granel = $18, fecha_vencimiento = $19, porcentaje_impuesto = $20, stock_actual = $21, es_combo = COALESCE($22, es_combo)
-         WHERE id = $23 RETURNING *`,
-        [barcode, description, category, stockMinimo, parseFloat(p.precio_costo_usd) || 0, parseFloat(p.precio_detalle_usd) || 0, parseFloat(p.precio_mayor_usd) || 0, parseFloat(p.precio_bulto_usd) || 0, cantMayorista, parseInt(p.cant_bulto) || 0, parseFloat(p.ganancia_detalle) || 0, parseFloat(p.ganancia_mayor) || 0, parseFloat(p.ganancia_bulto) || 0, !!p.fijar_margen, !!p.exento_impuesto, p.imagen_url || '', p.estado || 'Activo', isGranel, p.fecha_vencimiento || null, parseFloat(p.porcentaje_impuesto || 0), stockActual, p.es_combo !== undefined ? !!p.es_combo : null, prodId]
+         SET codigo_barras_clave = $1, descripcion = $2, categoria = $3, stock_minimo = $4, precio_costo_usd = $5, precio_detalle_usd = $6, precio_mayor_usd = $7, precio_bulto_usd = $8, cantidad_mayorista = $9, cant_bulto = $10, ganancia_detalle = $11, ganancia_mayor = $12, ganancia_bulto = $13, fijar_margen = $14, exento_impuesto = $15, imagen_url = $16, estado = $17, a_granel = $18, fecha_vencimiento = $19, porcentaje_impuesto = $20, stock_actual = $21, es_combo = COALESCE($22, es_combo),
+             etiqueta_mayor = COALESCE($23, etiqueta_mayor), imagen_mayor_url = COALESCE($24, imagen_mayor_url), etiqueta_bulto = COALESCE($25, etiqueta_bulto), imagen_bulto_url = COALESCE($26, imagen_bulto_url), preguntar_presentacion = COALESCE($27, preguntar_presentacion)
+         WHERE id = $28 RETURNING *`,
+        [barcode, description, category, stockMinimo, parseFloat(p.precio_costo_usd) || 0, parseFloat(p.precio_detalle_usd) || 0, parseFloat(p.precio_mayor_usd) || 0, parseFloat(p.precio_bulto_usd) || 0, cantMayorista, parseInt(p.cant_bulto) || 0, parseFloat(p.ganancia_detalle) || 0, parseFloat(p.ganancia_mayor) || 0, parseFloat(p.ganancia_bulto) || 0, !!p.fijar_margen, !!p.exento_impuesto, p.imagen_url || '', p.estado || 'Activo', isGranel, p.fecha_vencimiento || null, parseFloat(p.porcentaje_impuesto || 0), stockActual, p.es_combo !== undefined ? !!p.es_combo : null, p.etiqueta_mayor !== undefined ? String(p.etiqueta_mayor || '').trim() : null, p.imagen_mayor_url !== undefined ? String(p.imagen_mayor_url || '') : null, p.etiqueta_bulto !== undefined ? String(p.etiqueta_bulto || '').trim() : null, p.imagen_bulto_url !== undefined ? String(p.imagen_bulto_url || '') : null, p.preguntar_presentacion !== undefined ? !!p.preguntar_presentacion : null, prodId]
       );
       if (res.rowCount > 0) {
         const r = res.rows[0];
@@ -1258,7 +1651,7 @@ export async function updateProduct(p) {
           precio_detalle_usd: parseFloat(r.precio_detalle_usd),
           precio_mayor_usd: parseFloat(r.precio_mayor_usd),
           precio_bulto_usd: parseFloat(r.precio_bulto_usd || 0),
-          cantidad_mayorista: parseInt(r.cantidad_mayorista) || 12,
+          cantidad_mayorista: r.cantidad_mayorista !== null && r.cantidad_mayorista !== undefined ? Math.max(0, parseInt(r.cantidad_mayorista, 10) || 0) : 0,
           cant_bulto: parseInt(r.cant_bulto || 0),
           ganancia_detalle: parseFloat(r.ganancia_detalle || 0),
           ganancia_mayor: parseFloat(r.ganancia_mayor || 0),
@@ -1269,6 +1662,11 @@ export async function updateProduct(p) {
           a_granel: !!r.a_granel,
           fecha_vencimiento: r.fecha_vencimiento || undefined,
           imagen_url: r.imagen_url || '',
+          etiqueta_mayor: r.etiqueta_mayor || '',
+          imagen_mayor_url: r.imagen_mayor_url || '',
+          etiqueta_bulto: r.etiqueta_bulto || '',
+          imagen_bulto_url: r.imagen_bulto_url || '',
+          preguntar_presentacion: !!r.preguntar_presentacion,
           estado: r.estado || 'Activo'
         };
       }
@@ -3844,7 +4242,7 @@ export async function getSales(limit = null, sinceId = null, excludeTerminal = n
         ${limitClause}
       `, params);
 
-      return salesRes.rows.map(row => ({
+      const pgSales = salesRes.rows.map(row => ({
         id: row.id,
         caja_id: row.caja_id,
         factura_nro: row.factura_nro,
@@ -3909,22 +4307,65 @@ export async function getSales(limit = null, sinceId = null, excludeTerminal = n
         usuario: row.usuario,
         terminal: row.terminal
       }));
+      const walSales = readPendingTxEntries()
+        .filter(e => e.type === 'sale' && e.responsePreview)
+        .map(e => ({ ...e.responsePreview, offlineQueued: true, estatus: 'PENDIENTE_SYNC' }))
+        .filter(ws => !pgSales.some(ps => (ws.client_uuid && ps.client_uuid === ws.client_uuid) || ps.factura_nro === ws.factura_nro));
+      return walSales.length > 0 ? [...walSales.reverse(), ...pgSales] : pgSales;
     } catch (err) {
-      console.error('Error en getSales (Postgres):', err.message);
+      if (isPgConnectionError(err)) markPostgresDegraded(err);
+      console.error('Error en getSales (Postgres):', extractReadablePgError(err));
     }
   }
-  const sales = readJsonFile('sales.json', []);
+  const jsonSales = readJsonFile('sales.json', []);
+  const walPendingSales = readPendingTxEntries()
+    .filter(e => e.type === 'sale' && e.responsePreview)
+    .map(e => ({ ...e.responsePreview, offlineQueued: true, estatus: 'PENDIENTE_SYNC' }))
+    .filter(ws => !jsonSales.some(js => (ws.client_uuid && js.client_uuid === ws.client_uuid) || js.factura_nro === ws.factura_nro));
+  const mergedFallback = walPendingSales.length > 0 ? [...walPendingSales.reverse(), ...jsonSales] : jsonSales;
   if (sinceId && sinceId > 0) {
-    return sales.filter(s => s.id && s.id > sinceId && (excludeTerminal ? s.terminal !== excludeTerminal : true));
+    return mergedFallback.filter(sale => sale.id && sale.id > sinceId && (excludeTerminal ? sale.terminal !== excludeTerminal : true));
   }
-  return sales;
+  return mergedFallback;
 }
 
 export async function saveSale(s) {
-  if (usePostgres) {
-    const clientTarget = await pool.connect();
+  const clientUuid = (s && (s.client_uuid || s.clientUuid)) ? String(s.client_uuid || s.clientUuid).trim() : null;
+  const fromWalFlush = Boolean(s && s._fromWalFlush);
+
+  if (usePostgres && pgHealth.connected && pool) {
+    let clientTarget = null;
+    try {
+      clientTarget = await pool.connect();
+    } catch (connErr) {
+      if (isPgConnectionError(connErr)) {
+        markPostgresDegraded(connErr);
+        if (fromWalFlush) throw connErr;
+        return enqueuePendingTx('sale', { ...s, client_uuid: clientUuid || crypto.randomUUID() });
+      }
+      throw connErr;
+    }
+
     try {
       await clientTarget.query('BEGIN');
+
+      // 🛡️ IDEMPOTENCIA EN POSTGRESQL: si esta venta ya fue registrada con este client_uuid, devolverla sin duplicar ni descontar stock
+      if (clientUuid) {
+        const dupRes = await clientTarget.query('SELECT id, factura_nro, fecha FROM Ventas WHERE client_uuid = $1 LIMIT 1', [clientUuid]);
+        if (dupRes.rowCount > 0) {
+          await clientTarget.query('ROLLBACK');
+          const ex = dupRes.rows[0];
+          console.log(`🛡️ [Idempotencia PG] Venta ya registrada (${clientUuid}) -> retornando ${ex.factura_nro} sin duplicar.`);
+          return {
+            ...s,
+            id: ex.id,
+            factura_nro: ex.factura_nro,
+            client_uuid: clientUuid,
+            fecha: getLocalISODateString(new Date(ex.fecha)),
+            deduplicated: true
+          };
+        }
+      }
 
       // Resolve default fallback client dynamically from database
       let defaultClientRow = null;
@@ -4075,22 +4516,24 @@ export async function saveSale(s) {
       const tasaVal = parseFloat(s.tasa_cambio || s.tasa || (s.totalVES && s.totalUSD ? s.totalVES / s.totalUSD : 1)) || 1.00;
       const conTicketVal = s.con_ticket !== false;
 
-      const nowStr = getLocalISODateString();
+      const nowStr = (s.fecha && /^\d{4}-\d{2}-\d{2}/.test(String(s.fecha)))
+        ? getLocalISODateString(s.fecha)
+        : getLocalISODateString();
       const saleRes = await clientTarget.query(
         `INSERT INTO Ventas (
           factura_nro, cliente_id, usuario_id, caja_id, subtotal_usd, descuento_usd, total_usd, total_ves, 
           tasa_cambio, con_ticket,
           estacion_nombre, vuelto_usd, vuelto_ves, tipo_documento, nro_fiscal, serial_fiscal, nro_z, 
-          estatus_fiscal, base_imponible_usd, iva_usd, exento_usd, igtf_usd, fecha
+          estatus_fiscal, base_imponible_usd, iva_usd, exento_usd, igtf_usd, fecha, client_uuid
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) 
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24) 
          RETURNING id, fecha`,
         [
           factura_nro, clientId, userId, cajaId, s.subtotal, s.descuento, s.totalUSD, s.totalVES,
           tasaVal, conTicketVal,
           s.terminal || 'CAJA_PRINCIPAL', s.vueltoUSD || 0, s.vueltoVES || 0,
           tipoDoc, nroFiscal, serialFiscal, nroZ, estatusFiscal, baseImp, ivaVal, exentoVal, igtfVal,
-          nowStr
+          nowStr, clientUuid
         ]
       );
 
@@ -4348,16 +4791,53 @@ export async function saveSale(s) {
         ...s,
         id: saleId,
         factura_nro,
+        client_uuid: clientUuid || undefined,
         fecha: getLocalISODateString(new Date(saleRes.rows[0].fecha))
       };
     } catch (err) {
-      await clientTarget.query('ROLLBACK');
+      await clientTarget.query('ROLLBACK').catch(() => {});
+      // Carrera concurrente exacta con mismo client_uuid (PostgreSQL 23505 unique_violation)
+      if (err && err.code === '23505' && clientUuid) {
+        try {
+          const existingRes = await pool.query('SELECT id, factura_nro, fecha FROM Ventas WHERE client_uuid = $1 LIMIT 1', [clientUuid]);
+          if (existingRes.rowCount > 0) {
+            const ex = existingRes.rows[0];
+            return {
+              ...s,
+              id: ex.id,
+              factura_nro: ex.factura_nro,
+              client_uuid: clientUuid,
+              fecha: getLocalISODateString(new Date(ex.fecha)),
+              deduplicated: true
+            };
+          }
+        } catch (_) {}
+      }
+      if (isPgConnectionError(err)) {
+        markPostgresDegraded(err);
+        if (fromWalFlush) throw err;
+        console.warn('⚠️ [saveSale] PostgreSQL cayó durante el cobro. Guardando venta en cola WAL (pending_tx.jsonl):', err.message);
+        return enqueuePendingTx('sale', { ...s, client_uuid: clientUuid || crypto.randomUUID() });
+      }
       console.error('Error al registrar venta en Postgres:', err.message);
-      throw err; // Propagate error so server returns HTTP 500 and frontend knows the sale failed
+      throw err; // Errores de validación/negocio (ej: crédito insuficiente) sí se propagan al frontend
     } finally {
-      clientTarget.release();
+      if (clientTarget) {
+        try { clientTarget.release(); } catch (_) {}
+      }
     }
   }
+
+  // PostgreSQL momentáneamente desconectado: resguardar en cola WAL (pending_tx.jsonl) para sincronización automática
+  if (isPostgresConfigured) {
+    if (fromWalFlush) {
+      const e = new Error('PostgreSQL desconectado durante drenado WAL');
+      e.code = 'ECONNREFUSED';
+      throw e;
+    }
+    return enqueuePendingTx('sale', { ...s, client_uuid: clientUuid || crypto.randomUUID() });
+  }
+
   // JSON fallback: generate a sequential invoice number based on current max in file
   const sales = readJsonFile('sales.json', []);
   let factura_nro_json = s.factura_nro;
@@ -4895,9 +5375,25 @@ export async function cerrarCaja(cierre) {
         return true;
       }
     } catch (err) {
+      if (isPgConnectionError(err)) {
+        markPostgresDegraded(err);
+        if (cierre && cierre._fromWalFlush) throw err;
+        enqueuePendingTx('cierre', cierre);
+        return true;
+      }
       console.error('Error en cerrarCaja (Postgres):', err.message);
       throw err;
     }
+  }
+
+  if (isPostgresConfigured && (!usePostgres || !pgHealth.connected)) {
+    if (cierre && cierre._fromWalFlush) {
+      const e = new Error('PostgreSQL desconectado durante drenado WAL (cierre)');
+      e.code = 'ECONNREFUSED';
+      throw e;
+    }
+    enqueuePendingTx('cierre', cierre);
+    return true;
   }
 
   const cierres = readJsonFile('cierres.json', []);
@@ -5262,7 +5758,16 @@ export async function getCajaEstado(terminal, usuarioId, usuarioNombre) {
       };
     } catch (err) {
       console.error('Error en getCajaEstado (Postgres):', err.message);
+      if (isPgConnectionError(err)) {
+        markPostgresDegraded(err);
+        return { error: 'DB_OFFLINE', dbOffline: true };
+      }
+      return { error: err.message || 'DB_ERROR' };
     }
+  }
+
+  if (isPostgresConfigured && (!usePostgres || !pgHealth.connected)) {
+    return { error: 'DB_OFFLINE', dbOffline: true };
   }
 
   const activeCheck = readJsonFile('caja_activa.json', { abierta: false });
@@ -5446,8 +5951,8 @@ export async function forceCloseCaja(cajaId, adminName = 'ADMINISTRADOR') {
   return { success: true };
 }
 
-export async function registrarCajaMovimiento(tipo, descripcion, usd, ves, terminal, usuarioId, usuarioNombre, metodoPago = 'EFECTIVO', comisionVes = 0, comisionUsd = 0) {
-  if (usePostgres) {
+export async function registrarCajaMovimiento(tipo, descripcion, usd, ves, terminal, usuarioId, usuarioNombre, metodoPago = 'EFECTIVO', comisionVes = 0, comisionUsd = 0, opts = {}) {
+  if (usePostgres && pgHealth.connected && pool) {
     try {
       const termName = terminal || 'CAJA_PRINCIPAL';
       const sysConfig = await getCompanyConfig();
@@ -5493,9 +5998,24 @@ export async function registrarCajaMovimiento(tipo, descripcion, usd, ves, termi
         return true;
       }
     } catch (err) {
+      if (isPgConnectionError(err)) {
+        markPostgresDegraded(err);
+        if (opts && opts._fromWalFlush) throw err;
+        enqueuePendingTx('caja_mov', { tipo, descripcion, usd, ves, terminal, usuarioId, usuarioNombre, metodoPago, comisionVes, comisionUsd });
+        return true;
+      }
       console.error('Error en registrarCajaMovimiento (Postgres):', err.message);
       throw err;
     }
+  }
+  if (isPostgresConfigured && (!usePostgres || !pgHealth.connected)) {
+    if (opts && opts._fromWalFlush) {
+      const e = new Error('PostgreSQL desconectado durante drenado WAL (caja_mov)');
+      e.code = 'ECONNREFUSED';
+      throw e;
+    }
+    enqueuePendingTx('caja_mov', { tipo, descripcion, usd, ves, terminal, usuarioId, usuarioNombre, metodoPago, comisionVes, comisionUsd });
+    return true;
   }
   const activeCheck = readJsonFile('caja_activa.json', { abierta: false });
   if (activeCheck.abierta) {

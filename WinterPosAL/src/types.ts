@@ -36,6 +36,11 @@ export interface Product {
   receta_resumen?: string;
   producto_bulto_padre_id?: number | null;
   factor_conversion_bulto?: number;
+  etiqueta_mayor?: string;
+  imagen_mayor_url?: string;
+  etiqueta_bulto?: string;
+  imagen_bulto_url?: string;
+  preguntar_presentacion?: boolean;
 }
 
 export type PriceType = 'DETALLE' | 'MAYOR' | 'BULTO';
@@ -268,6 +273,8 @@ export interface Sale {
   estatus?: string;
   iva?: number;
   terminal?: string;
+  client_uuid?: string;
+  offlineQueued?: boolean;
   tipo_documento?: 'FACTURA_FISCAL' | 'NOTA_ENTREGA' | string;
   nro_fiscal?: string;
   serial_fiscal?: string;

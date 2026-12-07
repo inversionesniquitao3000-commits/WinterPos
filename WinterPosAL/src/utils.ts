@@ -903,6 +903,11 @@ export function getApiBaseUrl(): string {
     return `http://${savedIp}:${savedPort}/api`;
   }
   
+  // En servidor de desarrollo Vite (puerto 5173), usar proxy same-origin /api para evitar bloqueos CORS/PNA de Chrome
+  if (window.location.port === '5173') {
+    return '/api';
+  }
+
   return `http://127.0.0.1:${savedPort}/api`;
 }
 

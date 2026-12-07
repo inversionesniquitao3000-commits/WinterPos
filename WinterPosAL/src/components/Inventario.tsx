@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback, useDeferredValue } from 'react';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -40,6 +40,9 @@ interface InventarioProps {
     }[],
     reason: string
   ) => Promise<boolean>;
+  externalEditProduct?: Product | null;
+  onConsumeExternalEdit?: () => void;
+  onExternalEditClosed?: () => void;
 }
 
 const formatStockVal = (val: any, aGranel?: boolean) => {
@@ -131,9 +134,13 @@ export default function Inventario({
   onUpdateProductPricesBulk,
   onDeleteProduct,
   onUpdateProduct,
-  onUpdateProductStockBulk: _onUpdateProductStockBulk
+  onUpdateProductStockBulk: _onUpdateProductStockBulk,
+  externalEditProduct,
+  onConsumeExternalEdit,
+  onExternalEditClosed
 }: InventarioProps) {
   const { showAlert, showConfirm } = useDialog();
+  const externalEditStateRef = useRef<'idle' | 'opening' | 'open'>('idle');
   const hasPermission = (action: 'ver' | 'crear' | 'editar' | 'eliminar') => {
     if (!_currentUser || !_currentUser.rol) return true;
     if ((_currentUser.rol || '').toLowerCase() === 'administrador') return true;
@@ -215,7 +222,7 @@ export default function Inventario({
   // Product Image Large Viewer & Multi-Proposal Selector Modal
   const [imageViewerModal, setImageViewerModal] = useState<{
     isOpen: boolean;
-    target: 'edit' | 'new';
+    target: 'edit' | 'new' | 'edit_mayor' | 'edit_bulto' | 'new_mayor' | 'new_bulto';
     description: string;
     category: string;
     barcode: string;
@@ -326,7 +333,7 @@ export default function Inventario({
     }
   };
 
-  const handleUploadImageFile = async (file: File, target: 'new' | 'edit' | 'manager', product?: Product) => {
+  const handleUploadImageFile = async (file: File, target: 'new' | 'edit' | 'manager' | 'edit_mayor' | 'edit_bulto' | 'new_mayor' | 'new_bulto', product?: Product) => {
     if (!file) return;
     if (!file.type.startsWith('image/')) {
       showAlert('El archivo seleccionado debe ser una imagen válida (JPG, PNG, WEBP).', 'Formato Inválido', 'warning');
@@ -358,6 +365,14 @@ export default function Inventario({
             setNewImageUrl(data.imageUrl);
           } else if (target === 'edit') {
             setEditImageUrl(data.imageUrl);
+          } else if (target === 'edit_mayor') {
+            setEditImagenMayorUrl(data.imageUrl);
+          } else if (target === 'edit_bulto') {
+            setEditImagenBultoUrl(data.imageUrl);
+          } else if (target === 'new_mayor') {
+            setNewImagenMayorUrl(data.imageUrl);
+          } else if (target === 'new_bulto') {
+            setNewImagenBultoUrl(data.imageUrl);
           } else if (target === 'manager' && product) {
             const updated = { ...product, imagen_url: data.imageUrl };
             await onUpdateProduct(updated);
@@ -716,12 +731,79 @@ export default function Inventario({
     showToast(`✅ ¡Éxito! Se aplicaron ${updatedCount} fotos al catálogo (${bulkAiLogs.length - updatedCount} descartadas).`);
   };
 
+  const applyImageUrlToTarget = (
+    target: 'edit' | 'new' | 'edit_mayor' | 'edit_bulto' | 'new_mayor' | 'new_bulto',
+    url: string
+  ) => {
+    if (target === 'edit') setEditImageUrl(url);
+    else if (target === 'new') setNewImageUrl(url);
+    else if (target === 'edit_mayor') setEditImagenMayorUrl(url);
+    else if (target === 'edit_bulto') setEditImagenBultoUrl(url);
+    else if (target === 'new_mayor') setNewImagenMayorUrl(url);
+    else if (target === 'new_bulto') setNewImagenBultoUrl(url);
+  };
+
+  const buildPresentationSearchDesc = (
+    target: 'edit' | 'new' | 'edit_mayor' | 'edit_bulto' | 'new_mayor' | 'new_bulto'
+  ) => {
+    const isEdit = target.startsWith('edit');
+    const baseDesc = (isEdit ? editDesc : newDesc).trim();
+    const baseClean = baseDesc.split('/')[0].trim() || baseDesc;
+    if (target === 'edit_mayor' || target === 'new_mayor') {
+      const label = (isEdit ? editEtiquetaMayor : newEtiquetaMayor).trim() || 'Mayor';
+      return `${baseClean} ${label}`.trim();
+    }
+    if (target === 'edit_bulto' || target === 'new_bulto') {
+      const label = (isEdit ? editEtiquetaBulto : newEtiquetaBulto).trim() || 'Bulto Caja';
+      return `${baseClean} ${label}`.trim();
+    }
+    return baseDesc;
+  };
+
+  const handleGenerateAiForPresentation = async (
+    target: 'edit_mayor' | 'edit_bulto' | 'new_mayor' | 'new_bulto'
+  ) => {
+    const isEdit = target.startsWith('edit');
+    const desc = buildPresentationSearchDesc(target);
+    const cat = isEdit ? editCat : newCat;
+    const code = isEdit ? editBarcode : newBarcode;
+    if (!desc) {
+      showAlert('Escriba primero la descripción del producto o el nombre de la presentación.', 'Descripción Requerida', 'warning');
+      return;
+    }
+    setIsGeneratingAiImage(true);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/ai/generate-product-image`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description: desc, category: cat, barcode: code })
+      });
+      const data = await res.json();
+      if (data.success && data.imageUrl) {
+        applyImageUrlToTarget(target, data.imageUrl);
+        showToast(`✨ Imagen generada para "${desc}".`);
+      } else {
+        showAlert('No se pudo generar la imagen: ' + (data.error || 'Intente con "Ver / Propuestas"'), 'Aviso IA', 'warning');
+      }
+    } catch (err: any) {
+      showAlert('Error consultando IA: ' + err.message, 'Error', 'warning');
+    } finally {
+      setIsGeneratingAiImage(false);
+    }
+  };
+
   // Open image large viewer & proposal selector modal
-  const handleOpenImageViewerModal = async (target: 'edit' | 'new') => {
-    const desc = target === 'edit' ? editDesc : newDesc;
-    const cat = target === 'edit' ? editCat : newCat;
-    const code = target === 'edit' ? editBarcode : newBarcode;
-    const curr = target === 'edit' ? editImageUrl : newImageUrl;
+  const handleOpenImageViewerModal = async (target: 'edit' | 'new' | 'edit_mayor' | 'edit_bulto' | 'new_mayor' | 'new_bulto') => {
+    const isEdit = target.startsWith('edit');
+    const desc = buildPresentationSearchDesc(target);
+    const cat = isEdit ? editCat : newCat;
+    const code = isEdit ? editBarcode : newBarcode;
+    const curr = target === 'edit' ? editImageUrl
+      : target === 'new' ? newImageUrl
+      : target === 'edit_mayor' ? editImagenMayorUrl
+      : target === 'edit_bulto' ? editImagenBultoUrl
+      : target === 'new_mayor' ? newImagenMayorUrl
+      : newImagenBultoUrl;
 
     const initialCandidates: Array<{ url: string; title?: string; source?: string; isAi?: boolean; isCurrent?: boolean }> = [];
     if (curr) {
@@ -854,11 +936,7 @@ export default function Inventario({
         }
       }
 
-      if (imageViewerModal.target === 'edit') {
-        setEditImageUrl(finalUrl);
-      } else {
-        setNewImageUrl(finalUrl);
-      }
+      applyImageUrlToTarget(imageViewerModal.target, finalUrl);
 
       setImageViewerModal(prev => ({
         ...prev,
@@ -907,11 +985,7 @@ export default function Inventario({
           isCurrent: true
         };
 
-        if (imageViewerModal.target === 'edit') {
-          setEditImageUrl(data.imageUrl);
-        } else {
-          setNewImageUrl(data.imageUrl);
-        }
+        applyImageUrlToTarget(imageViewerModal.target, data.imageUrl);
 
         setImageViewerModal(prev => ({
           ...prev,
@@ -1685,6 +1759,41 @@ export default function Inventario({
   const [kardexEndDate, setKardexEndDate] = useState(getTodayLocalDateStr);
   const [kardexTypeFilter, setKardexTypeFilter] = useState('todos');
   const [kardexOperatorFilter, setKardexOperatorFilter] = useState('todos');
+  const [kardexPage, setKardexPage] = useState(1);
+  const [kardexPageSize, setKardexPageSize] = useState(100);
+  const [kardexSort, setKardexSort] = useState<{
+    key: 'date' | 'productCode' | 'productDescription' | 'type' | 'qty' | 'stock_anterior' | 'stock_posterior' | 'motivo' | 'usuario';
+    direction: 'asc' | 'desc';
+  }>({ key: 'date', direction: 'desc' });
+  const [kardexGroupSort, setKardexGroupSort] = useState<{
+    key: 'date' | 'type' | 'motivo' | 'totalItems' | 'totalQty' | 'usuario';
+    direction: 'asc' | 'desc';
+  }>({ key: 'date', direction: 'desc' });
+  const deferredKardexSearch = useDeferredValue(kardexSearchTerm);
+  const kardexScrollRef = useRef<HTMLDivElement>(null);
+
+  const handleToggleKardexSort = useCallback((
+    key: 'date' | 'productCode' | 'productDescription' | 'type' | 'qty' | 'stock_anterior' | 'stock_posterior' | 'motivo' | 'usuario'
+  ) => {
+    setKardexSort(prev => {
+      if (prev.key === key) {
+        return { key, direction: prev.direction === 'asc' ? 'desc' : 'asc' };
+      }
+      // Fecha por defecto más reciente primero; texto (A-Z) y números (Menor a Mayor) por defecto ascendente
+      return { key, direction: key === 'date' ? 'desc' : 'asc' };
+    });
+  }, []);
+
+  const handleToggleKardexGroupSort = useCallback((
+    key: 'date' | 'type' | 'motivo' | 'totalItems' | 'totalQty' | 'usuario'
+  ) => {
+    setKardexGroupSort(prev => {
+      if (prev.key === key) {
+        return { key, direction: prev.direction === 'asc' ? 'desc' : 'asc' };
+      }
+      return { key, direction: key === 'date' ? 'desc' : 'asc' };
+    });
+  }, []);
   const [selectedGroupedMovements, setSelectedGroupedMovements] = useState<InventoryMovement[] | null>(null);
 
   const handleSetKardexDatePreset = (preset: 'hoy' | 'ayer' | '7dias' | 'mes') => {
@@ -2627,66 +2736,110 @@ export default function Inventario({
     return Array.from(ops).sort();
   }, [safeMovements]);
 
-  const filteredMovements = useMemo(() => {
-    let result = [...safeMovements];
+  // Índice O(1) para identificar productos a granel sin búsquedas lineales O(N*M) por cada fila del Kardex
+  const bulkProductLookup = useMemo(() => {
+    const codes = new Set<string>();
+    const descs = new Set<string>();
+    for (let i = 0; i < safeProducts.length; i++) {
+      const p = safeProducts[i];
+      if (p && p.a_granel === true) {
+        if (p.barcode) codes.add(p.barcode);
+        if (p.description) descs.add(p.description);
+      }
+    }
+    return { codes, descs };
+  }, [safeProducts]);
 
-    // Ordenar por fecha más reciente primero (DESC)
+  const formatKardexVal = useCallback((numVal: number, showSign: boolean = false, isBulkProd: boolean = false) => {
+    const val = typeof numVal === 'number' ? numVal : (parseFloat(numVal as any) || 0);
+    if (isBulkProd) {
+      const isNeg = val < 0;
+      const abs = Math.abs(val);
+      const kg = Math.floor(abs);
+      const gr = Math.round((abs - kg) * 1000);
+      const parts: string[] = [];
+      if (kg > 0) parts.push(`${kg} Kg`);
+      if (gr > 0) parts.push(`${gr} Gr`);
+      if (parts.length === 0) parts.push('0 Kg');
+      const formatted = parts.join(' ');
+      if (isNeg) return `-${formatted}`;
+      if (showSign && val > 0) return `+${formatted}`;
+      return formatted;
+    }
+    const rounded = Math.round(val * 1000) / 1000 % 1 === 0 ? Math.round(val).toString() : val.toFixed(3);
+    if (showSign && val > 0) return `+${rounded}`;
+    return rounded;
+  }, []);
+
+  const filteredMovements = useMemo(() => {
+    if (activeSubTab !== 'movimientos') return [];
+
+    const term = deferredKardexSearch.trim().toLowerCase();
+    const fType = kardexTypeFilter !== 'todos' ? kardexTypeFilter.toLowerCase() : '';
+    const fOp = kardexOperatorFilter !== 'todos' ? kardexOperatorFilter.trim() : '';
+
+    // Filtrado en una sola pasada O(N) antes de ordenar (evita clonar arrays 5 veces y crear cientos de miles de new Date())
+    const result: InventoryMovement[] = [];
+    for (let i = 0; i < safeMovements.length; i++) {
+      const m = safeMovements[i];
+      if (!m) continue;
+
+      if (kardexFilterByRange) {
+        if (!m.date) continue;
+        const mDate = m.date.substring(0, 10);
+        if (kardexStartDate && mDate < kardexStartDate) continue;
+        if (kardexEndDate && mDate > kardexEndDate) continue;
+      }
+
+      if (fType) {
+        const mType = (m.type || '').toLowerCase();
+        if (fType === 'devolucion') {
+          if (mType !== 'devolucion' && mType !== 'devolución') continue;
+        } else if (mType !== fType) {
+          continue;
+        }
+      }
+
+      if (fOp && (m.usuario || '').trim() !== fOp) continue;
+
+      if (term) {
+        const matchCode = (m.productCode || '').toLowerCase().includes(term);
+        const matchDesc = !matchCode && (m.productDescription || '').toLowerCase().includes(term);
+        const matchMot = !matchCode && !matchDesc && (m.motivo || '').toLowerCase().includes(term);
+        if (!matchCode && !matchDesc && !matchMot) continue;
+      }
+
+      result.push(m);
+    }
+
+    // Ordenamiento ultrarrápido configurable por columna (A-Z / Z-A y Menor-Mayor / Mayor-Menor)
+    const dir = kardexSort.direction === 'asc' ? 1 : -1;
+    const sortKey = kardexSort.key;
     result.sort((a, b) => {
-      const dateA = new Date(a.date).getTime() || 0;
-      const dateB = new Date(b.date).getTime() || 0;
-      if (dateA !== dateB) return dateB - dateA;
+      let cmp = 0;
+      if (sortKey === 'date') {
+        const dA = a.date || '';
+        const dB = b.date || '';
+        cmp = dA < dB ? -1 : (dA > dB ? 1 : 0);
+      } else if (sortKey === 'qty' || sortKey === 'stock_anterior' || sortKey === 'stock_posterior') {
+        const nA = Number(a[sortKey] || 0);
+        const nB = Number(b[sortKey] || 0);
+        cmp = nA - nB;
+      } else {
+        const sA = String(a[sortKey] || '').toLowerCase();
+        const sB = String(b[sortKey] || '').toLowerCase();
+        cmp = sA.localeCompare(sB, 'es', { numeric: true });
+      }
+      if (cmp !== 0) return cmp * dir;
       return (b.id || 0) - (a.id || 0);
     });
 
-    // Filtro por Buscador (Código, Descripción o Motivo/Justificación)
-    if (kardexSearchTerm.trim() !== '') {
-      const term = kardexSearchTerm.toLowerCase();
-      result = result.filter(m =>
-        (m.productCode || '').toLowerCase().includes(term) ||
-        (m.productDescription || '').toLowerCase().includes(term) ||
-        (m.motivo || '').toLowerCase().includes(term)
-      );
-    }
-
-    // Filtro por Rango de Fechas (Desde - Hasta)
-    if (kardexFilterByRange) {
-      if (kardexStartDate) {
-        result = result.filter(m => {
-          if (!m.date) return false;
-          const mDate = m.date.substring(0, 10);
-          return mDate >= kardexStartDate;
-        });
-      }
-      if (kardexEndDate) {
-        result = result.filter(m => {
-          if (!m.date) return false;
-          const mDate = m.date.substring(0, 10);
-          return mDate <= kardexEndDate;
-        });
-      }
-    }
-
-    // Filtro por Tipo de Movimiento
-    if (kardexTypeFilter !== 'todos') {
-      result = result.filter(m => {
-        const mType = (m.type || '').toLowerCase();
-        const fType = kardexTypeFilter.toLowerCase();
-        if (fType === 'devolucion') {
-          return mType === 'devolucion' || mType === 'devolución';
-        }
-        return mType === fType;
-      });
-    }
-
-    // Filtro por Operador
-    if (kardexOperatorFilter !== 'todos') {
-      result = result.filter(m => (m.usuario || '').trim() === kardexOperatorFilter.trim());
-    }
-
     return result;
-  }, [safeMovements, kardexSearchTerm, kardexFilterByRange, kardexStartDate, kardexEndDate, kardexTypeFilter, kardexOperatorFilter]);
+  }, [activeSubTab, safeMovements, deferredKardexSearch, kardexFilterByRange, kardexStartDate, kardexEndDate, kardexTypeFilter, kardexOperatorFilter, kardexSort]);
 
   const groupedMovements = useMemo(() => {
+    if (activeSubTab !== 'movimientos' || kardexView !== 'resumen') return [];
+
     const groups: Record<string, {
       key: string;
       date: string;
@@ -2701,7 +2854,8 @@ export default function Inventario({
       movements: InventoryMovement[];
     }> = {};
 
-    filteredMovements.forEach(m => {
+    for (let i = 0; i < filteredMovements.length; i++) {
+      const m = filteredMovements[i];
       const dateMin = m.date ? m.date.replace('T', ' ').substring(0, 16) : '';
       const cleanMotivo = (m.motivo || '').trim();
       const groupKey = `${dateMin}_${cleanMotivo}_${m.usuario}_${m.type}`;
@@ -2720,8 +2874,7 @@ export default function Inventario({
           movements: []
         };
       }
-      const relatedProd = safeProducts.find(p => p.barcode === m.productCode || p.description === m.productDescription);
-      const isBulk = relatedProd?.a_granel === true || (m as any).a_granel === true;
+      const isBulk = (m as any).a_granel === true || bulkProductLookup.codes.has(m.productCode || '') || bulkProductLookup.descs.has(m.productDescription || '');
       const numQty = typeof m.qty === 'number' ? m.qty : (parseFloat(m.qty as any) || 0);
 
       groups[groupKey].totalItems += 1;
@@ -2733,10 +2886,57 @@ export default function Inventario({
         groups[groupKey].totalUds += numQty;
       }
       groups[groupKey].movements.push(m);
-    });
+    }
 
-    return Object.values(groups);
-  }, [filteredMovements, safeProducts]);
+    const arr = Object.values(groups);
+    const dir = kardexGroupSort.direction === 'asc' ? 1 : -1;
+    const sortKey = kardexGroupSort.key;
+    arr.sort((a, b) => {
+      let cmp = 0;
+      if (sortKey === 'date') {
+        const dA = a.date || '';
+        const dB = b.date || '';
+        cmp = dA < dB ? -1 : (dA > dB ? 1 : 0);
+      } else if (sortKey === 'totalItems' || sortKey === 'totalQty') {
+        cmp = (a[sortKey] || 0) - (b[sortKey] || 0);
+      } else {
+        const sA = String(a[sortKey] || '').toLowerCase();
+        const sB = String(b[sortKey] || '').toLowerCase();
+        cmp = sA.localeCompare(sB, 'es', { numeric: true });
+      }
+      return cmp * dir;
+    });
+    return arr;
+  }, [activeSubTab, kardexView, filteredMovements, bulkProductLookup, kardexGroupSort]);
+
+  // Resetear a página 1 cuando cambian filtros, vista, orden o tamaño de página
+  useEffect(() => {
+    setKardexPage(1);
+  }, [kardexView, deferredKardexSearch, kardexFilterByRange, kardexStartDate, kardexEndDate, kardexTypeFilter, kardexOperatorFilter, kardexPageSize, kardexSort, kardexGroupSort]);
+
+  const kardexTotalItems = kardexView === 'detallada' ? filteredMovements.length : groupedMovements.length;
+  const kardexTotalPages = Math.max(1, Math.ceil(kardexTotalItems / kardexPageSize));
+  const safeKardexPage = Math.min(kardexPage, kardexTotalPages);
+
+  const paginatedDetailedMovements = useMemo(() => {
+    if (kardexView !== 'detallada') return [];
+    const start = (safeKardexPage - 1) * kardexPageSize;
+    return filteredMovements.slice(start, start + kardexPageSize);
+  }, [kardexView, filteredMovements, safeKardexPage, kardexPageSize]);
+
+  const paginatedGroupedMovements = useMemo(() => {
+    if (kardexView !== 'resumen') return [];
+    const start = (safeKardexPage - 1) * kardexPageSize;
+    return groupedMovements.slice(start, start + kardexPageSize);
+  }, [kardexView, groupedMovements, safeKardexPage, kardexPageSize]);
+
+  const handleKardexPageChange = useCallback((nextPage: number) => {
+    const clamped = Math.max(1, Math.min(nextPage, kardexTotalPages));
+    setKardexPage(clamped);
+    if (kardexScrollRef.current) {
+      kardexScrollRef.current.scrollTop = 0;
+    }
+  }, [kardexTotalPages]);
 
   const existingCategories = useMemo(() => {
     const cats = new Set<string>();
@@ -3413,6 +3613,11 @@ export default function Inventario({
   const [newMinStock, setNewMinStock] = useState('5');
   const [newWholesaleQty, setNewWholesaleQty] = useState('12');
   const [newCantBulto, setNewCantBulto] = useState('0');
+  const [newEtiquetaMayor, setNewEtiquetaMayor] = useState('');
+  const [newImagenMayorUrl, setNewImagenMayorUrl] = useState('');
+  const [newEtiquetaBulto, setNewEtiquetaBulto] = useState('');
+  const [newImagenBultoUrl, setNewImagenBultoUrl] = useState('');
+  const [newPreguntarPresentacion, setNewPreguntarPresentacion] = useState(false);
   const [newTaxActive, setNewTaxActive] = useState(true);
   const [newTaxName, setNewTaxName] = useState('IVA');
   const [newTaxPct, setNewTaxPct] = useState('16');
@@ -3438,6 +3643,27 @@ export default function Inventario({
   const [editMinStock, setEditMinStock] = useState('5');
   const [editWholesaleQty, setEditWholesaleQty] = useState('0');
   const [editCantBulto, setEditCantBulto] = useState('0');
+  const [editEtiquetaMayor, setEditEtiquetaMayor] = useState('');
+  const [editImagenMayorUrl, setEditImagenMayorUrl] = useState('');
+  const [editEtiquetaBulto, setEditEtiquetaBulto] = useState('');
+  const [editImagenBultoUrl, setEditImagenBultoUrl] = useState('');
+  const [editPreguntarPresentacion, setEditPreguntarPresentacion] = useState(false);
+
+  const handleUploadPresentationImage = async (
+    file: File,
+    suffix: string,
+    setter: (url: string) => void
+  ) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async (ev) => {
+      const b64 = ev.target?.result as string;
+      if (!b64) return;
+      const cleanUrl = await ensureCleanImageUrl(b64, `pres_${suffix}_${Date.now()}`);
+      setter(cleanUrl || b64);
+    };
+    reader.readAsDataURL(file);
+  };
   const [editTaxActive, setEditTaxActive] = useState(true);
   const [editTaxName, setEditTaxName] = useState('IVA');
   const [editTaxPct, setEditTaxPct] = useState('16');
@@ -3607,6 +3833,11 @@ export default function Inventario({
     setEditMinStock((p.stock_minimo ?? 5).toString());
     setEditWholesaleQty((p.cantidad_mayorista !== undefined && p.cantidad_mayorista !== null ? p.cantidad_mayorista : 0).toString());
     setEditCantBulto((p.cant_bulto ?? 0).toString());
+    setEditEtiquetaMayor(p.etiqueta_mayor || '');
+    setEditImagenMayorUrl(p.imagen_mayor_url || '');
+    setEditEtiquetaBulto(p.etiqueta_bulto || '');
+    setEditImagenBultoUrl(p.imagen_bulto_url || '');
+    setEditPreguntarPresentacion(!!p.preguntar_presentacion);
     setEditTaxActive(!p.exento_impuesto);
     setEditTaxName('IVA');
     setEditTaxPct((p.porcentaje_impuesto && p.porcentaje_impuesto > 0 ? p.porcentaje_impuesto : 16).toString());
@@ -3672,6 +3903,25 @@ export default function Inventario({
     setShowEditProdModal(true);
   };
 
+  // Abrir modal completo de edición cuando es invocado externamente (ej. clic derecho en F1 Caja)
+  useEffect(() => {
+    if (externalEditProduct) {
+      externalEditStateRef.current = 'opening';
+      handleOpenEditProduct(externalEditProduct);
+      onConsumeExternalEdit?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalEditProduct]);
+
+  useEffect(() => {
+    if (showEditProdModal && externalEditStateRef.current === 'opening') {
+      externalEditStateRef.current = 'open';
+    } else if (!showEditProdModal && externalEditStateRef.current === 'open') {
+      externalEditStateRef.current = 'idle';
+      onExternalEditClosed?.();
+    }
+  }, [showEditProdModal, onExternalEditClosed]);
+
   const handleUpdateProductSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedProduct) return;
@@ -3736,6 +3986,8 @@ export default function Inventario({
     }
 
     const finalImg = await ensureCleanImageUrl(editImageUrl, finalBarcode);
+    const finalImgMayor = editImagenMayorUrl ? await ensureCleanImageUrl(editImagenMayorUrl, `${finalBarcode}_mayor`) : '';
+    const finalImgBulto = editImagenBultoUrl ? await ensureCleanImageUrl(editImagenBultoUrl, `${finalBarcode}_bulto`) : '';
 
     const updatedProd: Product = {
       ...selectedProduct,
@@ -3753,6 +4005,11 @@ export default function Inventario({
       exento_impuesto: !editTaxActive,
       porcentaje_impuesto: editTaxActive ? (parseFloat(editTaxPct) || 0) : 0,
       imagen_url: finalImg,
+      etiqueta_mayor: editEtiquetaMayor.trim(),
+      imagen_mayor_url: finalImgMayor,
+      etiqueta_bulto: editEtiquetaBulto.trim(),
+      imagen_bulto_url: finalImgBulto,
+      preguntar_presentacion: editPreguntarPresentacion,
       a_granel: editAGranel,
       es_combo: isCombo,
       fecha_vencimiento: editVencimiento.trim() !== '' ? editVencimiento.trim() : undefined,
@@ -4485,6 +4742,11 @@ export default function Inventario({
       exento_impuesto: !newTaxActive,
       porcentaje_impuesto: newTaxActive ? (parseFloat(newTaxPct) || 0) : 0,
       imagen_url: finalImg || '',
+      etiqueta_mayor: newEtiquetaMayor.trim(),
+      imagen_mayor_url: newImagenMayorUrl ? (await ensureCleanImageUrl(newImagenMayorUrl, `${barcodeVal}_mayor`)) : '',
+      etiqueta_bulto: newEtiquetaBulto.trim(),
+      imagen_bulto_url: newImagenBultoUrl ? (await ensureCleanImageUrl(newImagenBultoUrl, `${barcodeVal}_bulto`)) : '',
+      preguntar_presentacion: newPreguntarPresentacion,
       estado: 'Activo',
       a_granel: newAGranel,
       es_combo: newEsCombo,
@@ -4522,6 +4784,11 @@ export default function Inventario({
     setNewAGranel(false);
     setNewVencimiento('');
     setNewImageUrl('');
+    setNewEtiquetaMayor('');
+    setNewImagenMayorUrl('');
+    setNewEtiquetaBulto('');
+    setNewImagenBultoUrl('');
+    setNewPreguntarPresentacion(false);
   };
 
 
@@ -6248,9 +6515,9 @@ export default function Inventario({
 
       {/* MOVIMIENTOS KARDEX PANEL */}
       {activeSubTab === 'movimientos' && (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col h-[500px]">
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col h-[calc(100vh-375px)] min-h-[340px]">
           {/* HEADER & FILTER CONTROLS */}
-          <div className="bg-slate-55 px-5 py-3 border-b border-slate-200 space-y-3">
+          <div className="shrink-0 bg-slate-50 px-5 py-3 border-b border-slate-200 space-y-3">
             <div className="flex flex-wrap justify-between items-center gap-4">
               <div className="flex items-center gap-4">
                 <h2 className="text-xs font-bold text-slate-600 uppercase tracking-widest flex items-center gap-2 font-sans">
@@ -6435,20 +6702,43 @@ export default function Inventario({
             </div>
           </div>
 
-          <div className="flex-grow overflow-y-auto">
+          <div ref={kardexScrollRef} className="flex-1 min-h-0 overflow-y-auto">
             {kardexView === 'detallada' ? (
               <table className="w-full border-collapse text-left">
-                <thead className="sticky top-0 bg-slate-55 border-b border-slate-200 text-slate-550">
+                <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-slate-600 shadow-xs select-none">
                   <tr>
-                    <th className="px-4 py-3 font-sans uppercase">Fecha/Hora</th>
-                    <th className="px-4 py-3 font-sans uppercase">Código</th>
-                    <th className="px-4 py-3 font-sans uppercase">Producto</th>
-                    <th className="px-4 py-3 text-center font-sans uppercase">Tipo Mov.</th>
-                    <th className="px-4 py-3 text-center font-sans uppercase">Cantidad</th>
-                    <th className="px-4 py-3 text-center font-sans uppercase">Stock Ant.</th>
-                    <th className="px-4 py-3 text-center font-sans uppercase">Stock Post.</th>
-                    <th className="px-4 py-3 font-sans uppercase">Justificación / Motivo</th>
-                    <th className="px-4 py-3 font-sans uppercase">Operador</th>
+                    {[
+                      { key: 'date' as const, label: 'Fecha/Hora', align: 'left', tip: 'Ordenar por Fecha/Hora' },
+                      { key: 'productCode' as const, label: 'Código', align: 'left', tip: 'Ordenar Código (A–Z / Z–A)' },
+                      { key: 'productDescription' as const, label: 'Producto', align: 'left', tip: 'Ordenar Producto (A–Z / Z–A)' },
+                      { key: 'type' as const, label: 'Tipo Mov.', align: 'center', tip: 'Ordenar por Tipo de Movimiento (A–Z / Z–A)' },
+                      { key: 'qty' as const, label: 'Cantidad', align: 'center', tip: 'Ordenar Cantidad (Menor a Mayor / Mayor a Menor)' },
+                      { key: 'stock_anterior' as const, label: 'Stock Ant.', align: 'center', tip: 'Ordenar Stock Anterior (Menor a Mayor / Mayor a Menor)' },
+                      { key: 'stock_posterior' as const, label: 'Stock Post.', align: 'center', tip: 'Ordenar Stock Posterior (Menor a Mayor / Mayor a Menor)' },
+                      { key: 'motivo' as const, label: 'Justificación / Motivo', align: 'left', tip: 'Ordenar Motivo (A–Z / Z–A)' },
+                      { key: 'usuario' as const, label: 'Operador', align: 'left', tip: 'Ordenar Operador (A–Z / Z–A)' },
+                    ].map(col => {
+                      const isActive = kardexSort.key === col.key;
+                      return (
+                        <th
+                          key={col.key}
+                          onClick={() => handleToggleKardexSort(col.key)}
+                          title={col.tip}
+                          className={`px-4 py-3 font-sans uppercase cursor-pointer transition-colors hover:bg-slate-200/80 ${isActive ? 'text-sky-700 bg-sky-50/70' : ''} ${col.align === 'center' ? 'text-center' : 'text-left'}`}
+                        >
+                          <div className={`inline-flex items-center gap-1 ${col.align === 'center' ? 'justify-center' : ''}`}>
+                            <span>{col.label}</span>
+                            {isActive ? (
+                              kardexSort.direction === 'asc'
+                                ? <ArrowUp className="w-3 h-3 text-sky-600 flex-shrink-0" />
+                                : <ArrowDown className="w-3 h-3 text-sky-600 flex-shrink-0" />
+                            ) : (
+                              <ArrowUpDown className="w-3 h-3 text-slate-400 opacity-60 flex-shrink-0" />
+                            )}
+                          </div>
+                        </th>
+                      );
+                    })}
                     <th className="px-4 py-3 text-center font-sans uppercase">Detalle</th>
                   </tr>
                 </thead>
@@ -6483,7 +6773,7 @@ export default function Inventario({
                       </td>
                     </tr>
                   ) : (
-                    filteredMovements.map(m => {
+                    paginatedDetailedMovements.map(m => {
                       let typeColor = 'text-blue-700 bg-blue-50 border-blue-200';
                       if (m.type === 'Entrada') typeColor = 'text-green-700 bg-green-50 border-green-200';
                       if (m.type === 'Salida') typeColor = 'text-orange-700 bg-orange-50 border-orange-200';
@@ -6491,29 +6781,7 @@ export default function Inventario({
                       if (m.type === 'Devolucion' || m.type === 'Devolución') typeColor = 'text-yellow-700 bg-yellow-50 border-yellow-250 font-bold';
                       if (m.type === 'Ajuste') typeColor = 'text-indigo-700 bg-indigo-50 border-indigo-200 font-bold';
 
-                      const relatedProd = safeProducts.find(p => p.barcode === m.productCode || p.description === m.productDescription);
-                      const isBulk = relatedProd?.a_granel === true || (m as any).a_granel === true;
-
-                      const formatKardexVal = (numVal: number, showSign: boolean = false, isBulkProd: boolean = isBulk) => {
-                        const val = typeof numVal === 'number' ? numVal : (parseFloat(numVal as any) || 0);
-                        if (isBulkProd) {
-                          const isNeg = val < 0;
-                          const abs = Math.abs(val);
-                          const kg = Math.floor(abs);
-                          const gr = Math.round((abs - kg) * 1000);
-                          const parts: string[] = [];
-                          if (kg > 0) parts.push(`${kg} Kg`);
-                          if (gr > 0) parts.push(`${gr} Gr`);
-                          if (parts.length === 0) parts.push('0 Kg');
-                          const formatted = parts.join(' ');
-                          if (isNeg) return `-${formatted}`;
-                          if (showSign && val > 0) return `+${formatted}`;
-                          return formatted;
-                        }
-                        const rounded = Math.round(val * 1000) / 1000 % 1 === 0 ? Math.round(val).toString() : val.toFixed(3);
-                        if (showSign && val > 0) return `+${rounded}`;
-                        return rounded;
-                      };
+                      const isBulk = (m as any).a_granel === true || bulkProductLookup.codes.has(m.productCode || '') || bulkProductLookup.descs.has(m.productDescription || '');
 
                       return (
                         <tr key={m.id} className="hover:bg-slate-55/50">
@@ -6558,14 +6826,37 @@ export default function Inventario({
               </table>
             ) : (
               <table className="w-full border-collapse text-left">
-                <thead className="sticky top-0 bg-slate-55 border-b border-slate-200 text-slate-550">
+                <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-slate-600 shadow-xs select-none">
                   <tr>
-                    <th className="px-4 py-3 font-sans uppercase">Fecha/Hora (Minuto)</th>
-                    <th className="px-4 py-3 text-center font-sans uppercase">Tipo Mov.</th>
-                    <th className="px-4 py-3 font-sans uppercase">Justificación / Motivo</th>
-                    <th className="px-4 py-3 text-center font-sans uppercase">Total Ítems</th>
-                    <th className="px-4 py-3 text-center font-sans uppercase">Cantidad Total</th>
-                    <th className="px-4 py-3 font-sans uppercase">Operador</th>
+                    {[
+                      { key: 'date' as const, label: 'Fecha/Hora (Minuto)', align: 'left', tip: 'Ordenar por Fecha/Hora' },
+                      { key: 'type' as const, label: 'Tipo Mov.', align: 'center', tip: 'Ordenar Tipo de Movimiento (A–Z / Z–A)' },
+                      { key: 'motivo' as const, label: 'Justificación / Motivo', align: 'left', tip: 'Ordenar Motivo (A–Z / Z–A)' },
+                      { key: 'totalItems' as const, label: 'Total Ítems', align: 'center', tip: 'Ordenar Total Ítems (Menor a Mayor / Mayor a Menor)' },
+                      { key: 'totalQty' as const, label: 'Cantidad Total', align: 'center', tip: 'Ordenar Cantidad Total (Menor a Mayor / Mayor a Menor)' },
+                      { key: 'usuario' as const, label: 'Operador', align: 'left', tip: 'Ordenar Operador (A–Z / Z–A)' },
+                    ].map(col => {
+                      const isActive = kardexGroupSort.key === col.key;
+                      return (
+                        <th
+                          key={col.key}
+                          onClick={() => handleToggleKardexGroupSort(col.key)}
+                          title={col.tip}
+                          className={`px-4 py-3 font-sans uppercase cursor-pointer transition-colors hover:bg-slate-200/80 ${isActive ? 'text-sky-700 bg-sky-50/70' : ''} ${col.align === 'center' ? 'text-center' : 'text-left'}`}
+                        >
+                          <div className={`inline-flex items-center gap-1 ${col.align === 'center' ? 'justify-center' : ''}`}>
+                            <span>{col.label}</span>
+                            {isActive ? (
+                              kardexGroupSort.direction === 'asc'
+                                ? <ArrowUp className="w-3 h-3 text-sky-600 flex-shrink-0" />
+                                : <ArrowDown className="w-3 h-3 text-sky-600 flex-shrink-0" />
+                            ) : (
+                              <ArrowUpDown className="w-3 h-3 text-slate-400 opacity-60 flex-shrink-0" />
+                            )}
+                          </div>
+                        </th>
+                      );
+                    })}
                     <th className="px-4 py-3 text-center font-sans uppercase">Detalle</th>
                   </tr>
                 </thead>
@@ -6600,7 +6891,7 @@ export default function Inventario({
                       </td>
                     </tr>
                   ) : (
-                    groupedMovements.map(g => {
+                    paginatedGroupedMovements.map(g => {
                       let typeColor = 'text-blue-700 bg-blue-50 border-blue-200';
                       if (g.type === 'Entrada') typeColor = 'text-green-700 bg-green-50 border-green-200';
                       if (g.type === 'Salida') typeColor = 'text-orange-700 bg-orange-50 border-orange-200';
@@ -6664,6 +6955,73 @@ export default function Inventario({
               </table>
             )}
           </div>
+
+          {/* BARRA DE PAGINACIÓN KARDEX (Evita congelamiento con miles de registros) */}
+          {kardexTotalItems > 0 && (
+            <div className="shrink-0 bg-slate-50 border-t border-slate-200 px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-[11px] font-sans text-slate-600 select-none">
+              <div className="flex items-center gap-3">
+                <span>
+                  Mostrando{' '}
+                  <strong className="text-slate-900 font-mono">
+                    {((safeKardexPage - 1) * kardexPageSize + 1).toLocaleString()}–{Math.min(safeKardexPage * kardexPageSize, kardexTotalItems).toLocaleString()}
+                  </strong>{' '}
+                  de <strong className="text-slate-900 font-mono">{kardexTotalItems.toLocaleString()}</strong> {kardexView === 'detallada' ? 'registros' : 'lotes'}
+                </span>
+                <label className="flex items-center gap-1.5 text-[10.5px] text-slate-500">
+                  <span>Por página:</span>
+                  <select
+                    value={kardexPageSize}
+                    onChange={(e) => setKardexPageSize(Number(e.target.value))}
+                    className="bg-white border border-slate-300 rounded px-1.5 py-0.5 text-[11px] font-bold text-slate-700 focus:outline-none focus:border-sky-500 cursor-pointer"
+                  >
+                    <option value={50}>50</option>
+                    <option value={100}>100</option>
+                    <option value={200}>200</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeKardexPage <= 1}
+                  onClick={() => handleKardexPageChange(1)}
+                  className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed font-bold text-slate-700 cursor-pointer"
+                  title="Primera página"
+                >
+                  «
+                </button>
+                <button
+                  type="button"
+                  disabled={safeKardexPage <= 1}
+                  onClick={() => handleKardexPageChange(safeKardexPage - 1)}
+                  className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed font-bold text-slate-700 cursor-pointer"
+                >
+                  ‹ Anterior
+                </button>
+                <span className="px-2.5 py-1 font-mono font-bold text-slate-700 bg-white border border-slate-200 rounded">
+                  Pág. {safeKardexPage} / {kardexTotalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeKardexPage >= kardexTotalPages}
+                  onClick={() => handleKardexPageChange(safeKardexPage + 1)}
+                  className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed font-bold text-slate-700 cursor-pointer"
+                >
+                  Siguiente ›
+                </button>
+                <button
+                  type="button"
+                  disabled={safeKardexPage >= kardexTotalPages}
+                  onClick={() => handleKardexPageChange(kardexTotalPages)}
+                  className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed font-bold text-slate-700 cursor-pointer"
+                  title="Última página"
+                >
+                  »
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -6706,8 +7064,7 @@ export default function Inventario({
                 </thead>
                 <tbody className="divide-y divide-slate-100 font-sans text-slate-700">
                   {selectedGroupedMovements.map(m => {
-                    const relatedProd = safeProducts.find(p => p.barcode === m.productCode || p.description === m.productDescription);
-                    const isBulk = relatedProd?.a_granel === true || (m as any).a_granel === true;
+                    const isBulk = (m as any).a_granel === true || bulkProductLookup.codes.has(m.productCode || '') || bulkProductLookup.descs.has(m.productDescription || '');
 
                     const formatKardexVal = (numVal: number, showSign: boolean = false, isBulkProd: boolean = isBulk) => {
                       const val = typeof numVal === 'number' ? numVal : (parseFloat(numVal as any) || 0);
@@ -6875,7 +7232,7 @@ export default function Inventario({
       {activeSubTab === 'precios' && (() => {
         const filteredHistory = getFilteredAndSortedHistory();
         return (
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col h-[500px]">
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col h-[calc(100vh-375px)] min-h-[340px]">
             <div className="bg-slate-55 px-5 py-4 border-b border-slate-200 flex justify-between items-center">
               <h2 className="text-xs font-bold text-slate-600 uppercase tracking-widest flex items-center gap-2 font-sans">
                 <Layers className="w-4 h-4 text-winter-inventarioStart" />
@@ -8683,6 +9040,180 @@ export default function Inventario({
                     </div>
                   </div>
 
+                  {/* PRESENTACIONES VISUALES EN CAJA (Foto y nombre para Mayor / Bulto) */}
+                  <div className="mt-2.5 bg-indigo-50/50 border border-indigo-200/80 rounded-xl p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-black uppercase tracking-wide text-indigo-900 flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                        Presentaciones Visuales en Caja (Opcional)
+                      </span>
+                      <label className="inline-flex items-center gap-1.5 text-[10.5px] font-bold text-indigo-800 cursor-pointer select-none bg-white px-2 py-0.5 rounded-md border border-indigo-200">
+                        <input
+                          type="checkbox"
+                          checked={newPreguntarPresentacion}
+                          onChange={(e) => setNewPreguntarPresentacion(e.target.checked)}
+                          className="w-3.5 h-3.5 rounded text-indigo-600 cursor-pointer"
+                        />
+                        <span>Preguntar presentación al escanear</span>
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {/* Presentación Mayor */}
+                      <div className="bg-white border border-blue-200 rounded-xl p-2.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-black uppercase text-blue-800">Presentación Mayor</span>
+                          {newImagenMayorUrl && (
+                            <button type="button" onClick={() => setNewImagenMayorUrl('')} className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer">
+                              Quitar
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenImageViewerModal('new_mayor')}
+                            className="w-14 h-14 rounded-lg border border-blue-200 bg-slate-50 hover:border-blue-400 flex items-center justify-center overflow-hidden shrink-0 cursor-pointer transition-all"
+                            title="Clic para ver o buscar propuestas de imagen"
+                          >
+                            {newImagenMayorUrl ? (
+                              <img src={formatImageUrl(newImagenMayorUrl)} alt="Mayor" className="w-full h-full object-contain" />
+                            ) : (
+                              <ImageIcon className="w-5 h-5 text-blue-300" />
+                            )}
+                          </button>
+                          <div className="flex-1 min-w-0 space-y-1.5">
+                            <input
+                              type="text"
+                              value={newEtiquetaMayor}
+                              onChange={(e) => setNewEtiquetaMayor(e.target.value)}
+                              placeholder="Nombre Mayor (ej. Medio Cartón)"
+                              className="w-full bg-slate-50 border border-blue-200 rounded-md px-2 py-1 text-[11px] font-bold text-slate-800 focus:outline-none focus:border-blue-500"
+                            />
+                            <input
+                              type="text"
+                              value={newImagenMayorUrl}
+                              onChange={(e) => setNewImagenMayorUrl(e.target.value)}
+                              placeholder="URL de imagen o use los botones..."
+                              className="w-full bg-slate-50 border border-slate-200 rounded-md px-2 py-0.5 text-[10px] text-slate-600 focus:outline-none"
+                            />
+                            <div className="flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenImageViewerModal('new_mayor')}
+                                className="bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 cursor-pointer transition-all"
+                                title="Buscar propuestas de fotos en internet"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>Ver / Propuestas</span>
+                              </button>
+                              <label className="bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-700 text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 cursor-pointer transition-all">
+                                <Upload className="w-3 h-3" />
+                                <span>Subir</span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) handleUploadPresentationImage(f, 'mayor', setNewImagenMayorUrl);
+                                    e.target.value = '';
+                                  }}
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                disabled={isGeneratingAiImage}
+                                onClick={() => handleGenerateAiForPresentation('new_mayor')}
+                                className="bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 disabled:opacity-50 text-white text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 shadow-xs cursor-pointer transition-all"
+                                title="Generar imagen automáticamente con IA"
+                              >
+                                <Sparkles className="w-3 h-3 text-amber-300" />
+                                <span>{isGeneratingAiImage ? 'Generando...' : 'Generar IA'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Presentación Bulto / Caja */}
+                      <div className="bg-white border border-amber-200 rounded-xl p-2.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-black uppercase text-amber-900">Presentación Bulto / Caja</span>
+                          {newImagenBultoUrl && (
+                            <button type="button" onClick={() => setNewImagenBultoUrl('')} className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer">
+                              Quitar
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenImageViewerModal('new_bulto')}
+                            className="w-14 h-14 rounded-lg border border-amber-200 bg-slate-50 hover:border-amber-400 flex items-center justify-center overflow-hidden shrink-0 cursor-pointer transition-all"
+                            title="Clic para ver o buscar propuestas de imagen"
+                          >
+                            {newImagenBultoUrl ? (
+                              <img src={formatImageUrl(newImagenBultoUrl)} alt="Bulto" className="w-full h-full object-contain" />
+                            ) : (
+                              <ImageIcon className="w-5 h-5 text-amber-300" />
+                            )}
+                          </button>
+                          <div className="flex-1 min-w-0 space-y-1.5">
+                            <input
+                              type="text"
+                              value={newEtiquetaBulto}
+                              onChange={(e) => setNewEtiquetaBulto(e.target.value)}
+                              placeholder="Nombre Bulto (ej. Cartón Completo)"
+                              className="w-full bg-slate-50 border border-amber-200 rounded-md px-2 py-1 text-[11px] font-bold text-slate-800 focus:outline-none focus:border-amber-500"
+                            />
+                            <input
+                              type="text"
+                              value={newImagenBultoUrl}
+                              onChange={(e) => setNewImagenBultoUrl(e.target.value)}
+                              placeholder="URL de imagen o use los botones..."
+                              className="w-full bg-slate-50 border border-slate-200 rounded-md px-2 py-0.5 text-[10px] text-slate-600 focus:outline-none"
+                            />
+                            <div className="flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenImageViewerModal('new_bulto')}
+                                className="bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 cursor-pointer transition-all"
+                                title="Buscar propuestas de fotos en internet"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>Ver / Propuestas</span>
+                              </button>
+                              <label className="bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-700 text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 cursor-pointer transition-all">
+                                <Upload className="w-3 h-3" />
+                                <span>Subir</span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) handleUploadPresentationImage(f, 'bulto', setNewImagenBultoUrl);
+                                    e.target.value = '';
+                                  }}
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                disabled={isGeneratingAiImage}
+                                onClick={() => handleGenerateAiForPresentation('new_bulto')}
+                                className="bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 disabled:opacity-50 text-white text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 shadow-xs cursor-pointer transition-all"
+                                title="Generar imagen automáticamente con IA"
+                              >
+                                <Sparkles className="w-3 h-3 text-amber-300" />
+                                <span>{isGeneratingAiImage ? 'Generando...' : 'Generar IA'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
                 </div>
 
               </div>
@@ -9366,6 +9897,180 @@ export default function Inventario({
                           </div>
                         );
                       })()}
+                    </div>
+                  </div>
+
+                  {/* PRESENTACIONES VISUALES EN CAJA (Foto y nombre para Mayor / Bulto) */}
+                  <div className="mt-2.5 bg-indigo-50/50 border border-indigo-200/80 rounded-xl p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-black uppercase tracking-wide text-indigo-900 flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                        Presentaciones Visuales en Caja (Opcional)
+                      </span>
+                      <label className="inline-flex items-center gap-1.5 text-[10.5px] font-bold text-indigo-800 cursor-pointer select-none bg-white px-2 py-0.5 rounded-md border border-indigo-200">
+                        <input
+                          type="checkbox"
+                          checked={editPreguntarPresentacion}
+                          onChange={(e) => setEditPreguntarPresentacion(e.target.checked)}
+                          className="w-3.5 h-3.5 rounded text-indigo-600 cursor-pointer"
+                        />
+                        <span>Preguntar presentación al escanear</span>
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {/* Presentación Mayor */}
+                      <div className="bg-white border border-blue-200 rounded-xl p-2.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-black uppercase text-blue-800">Presentación Mayor</span>
+                          {editImagenMayorUrl && (
+                            <button type="button" onClick={() => setEditImagenMayorUrl('')} className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer">
+                              Quitar
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenImageViewerModal('edit_mayor')}
+                            className="w-14 h-14 rounded-lg border border-blue-200 bg-slate-50 hover:border-blue-400 flex items-center justify-center overflow-hidden shrink-0 cursor-pointer transition-all"
+                            title="Clic para ver o buscar propuestas de imagen"
+                          >
+                            {editImagenMayorUrl ? (
+                              <img src={formatImageUrl(editImagenMayorUrl)} alt="Mayor" className="w-full h-full object-contain" />
+                            ) : (
+                              <ImageIcon className="w-5 h-5 text-blue-300" />
+                            )}
+                          </button>
+                          <div className="flex-1 min-w-0 space-y-1.5">
+                            <input
+                              type="text"
+                              value={editEtiquetaMayor}
+                              onChange={(e) => setEditEtiquetaMayor(e.target.value)}
+                              placeholder="Nombre Mayor (ej. Medio Cartón)"
+                              className="w-full bg-slate-50 border border-blue-200 rounded-md px-2 py-1 text-[11px] font-bold text-slate-800 focus:outline-none focus:border-blue-500"
+                            />
+                            <input
+                              type="text"
+                              value={editImagenMayorUrl}
+                              onChange={(e) => setEditImagenMayorUrl(e.target.value)}
+                              placeholder="URL de imagen o use los botones..."
+                              className="w-full bg-slate-50 border border-slate-200 rounded-md px-2 py-0.5 text-[10px] text-slate-600 focus:outline-none"
+                            />
+                            <div className="flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenImageViewerModal('edit_mayor')}
+                                className="bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 cursor-pointer transition-all"
+                                title="Buscar propuestas de fotos en internet"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>Ver / Propuestas</span>
+                              </button>
+                              <label className="bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-700 text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 cursor-pointer transition-all">
+                                <Upload className="w-3 h-3" />
+                                <span>Subir</span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) handleUploadPresentationImage(f, 'mayor', setEditImagenMayorUrl);
+                                    e.target.value = '';
+                                  }}
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                disabled={isGeneratingAiImage}
+                                onClick={() => handleGenerateAiForPresentation('edit_mayor')}
+                                className="bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 disabled:opacity-50 text-white text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 shadow-xs cursor-pointer transition-all"
+                                title="Generar imagen automáticamente con IA"
+                              >
+                                <Sparkles className="w-3 h-3 text-amber-300" />
+                                <span>{isGeneratingAiImage ? 'Generando...' : 'Generar IA'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Presentación Bulto / Caja */}
+                      <div className="bg-white border border-amber-200 rounded-xl p-2.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-black uppercase text-amber-900">Presentación Bulto / Caja</span>
+                          {editImagenBultoUrl && (
+                            <button type="button" onClick={() => setEditImagenBultoUrl('')} className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer">
+                              Quitar
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenImageViewerModal('edit_bulto')}
+                            className="w-14 h-14 rounded-lg border border-amber-200 bg-slate-50 hover:border-amber-400 flex items-center justify-center overflow-hidden shrink-0 cursor-pointer transition-all"
+                            title="Clic para ver o buscar propuestas de imagen"
+                          >
+                            {editImagenBultoUrl ? (
+                              <img src={formatImageUrl(editImagenBultoUrl)} alt="Bulto" className="w-full h-full object-contain" />
+                            ) : (
+                              <ImageIcon className="w-5 h-5 text-amber-300" />
+                            )}
+                          </button>
+                          <div className="flex-1 min-w-0 space-y-1.5">
+                            <input
+                              type="text"
+                              value={editEtiquetaBulto}
+                              onChange={(e) => setEditEtiquetaBulto(e.target.value)}
+                              placeholder="Nombre Bulto (ej. Cartón Completo)"
+                              className="w-full bg-slate-50 border border-amber-200 rounded-md px-2 py-1 text-[11px] font-bold text-slate-800 focus:outline-none focus:border-amber-500"
+                            />
+                            <input
+                              type="text"
+                              value={editImagenBultoUrl}
+                              onChange={(e) => setEditImagenBultoUrl(e.target.value)}
+                              placeholder="URL de imagen o use los botones..."
+                              className="w-full bg-slate-50 border border-slate-200 rounded-md px-2 py-0.5 text-[10px] text-slate-600 focus:outline-none"
+                            />
+                            <div className="flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenImageViewerModal('edit_bulto')}
+                                className="bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 cursor-pointer transition-all"
+                                title="Buscar propuestas de fotos en internet"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>Ver / Propuestas</span>
+                              </button>
+                              <label className="bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-700 text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 cursor-pointer transition-all">
+                                <Upload className="w-3 h-3" />
+                                <span>Subir</span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) handleUploadPresentationImage(f, 'bulto', setEditImagenBultoUrl);
+                                    e.target.value = '';
+                                  }}
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                disabled={isGeneratingAiImage}
+                                onClick={() => handleGenerateAiForPresentation('edit_bulto')}
+                                className="bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 disabled:opacity-50 text-white text-[9.5px] font-bold py-0.5 px-2 rounded-md flex items-center gap-1 shadow-xs cursor-pointer transition-all"
+                                title="Generar imagen automáticamente con IA"
+                              >
+                                <Sparkles className="w-3 h-3 text-amber-300" />
+                                <span>{isGeneratingAiImage ? 'Generando...' : 'Generar IA'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
                     </div>
                   </div>
 
@@ -14749,7 +15454,7 @@ export default function Inventario({
                   <h3 className="text-xs font-black uppercase tracking-wider font-mono flex items-center gap-2">
                     <span>Visor en Grande & Propuestas de Imagen</span>
                     <span className="bg-indigo-600/60 text-[9px] px-1.5 py-0.5 rounded text-indigo-200 font-sans font-bold">
-                      {imageViewerModal.target === 'edit' ? 'Ficha de Edición' : 'Nuevo Producto'}
+                      {imageViewerModal.target === 'edit' ? 'Ficha de Edición' : imageViewerModal.target === 'new' ? 'Nuevo Producto' : imageViewerModal.target.endsWith('mayor') ? 'Presentación Mayor' : 'Presentación Bulto'}
                     </span>
                   </h3>
                   <p className="text-[11px] text-slate-300 font-medium truncate max-w-md">
@@ -14857,8 +15562,7 @@ export default function Inventario({
                       <button
                         type="button"
                         onClick={() => {
-                          if (imageViewerModal.target === 'edit') setEditImageUrl('');
-                          else setNewImageUrl('');
+                          applyImageUrlToTarget(imageViewerModal.target, '');
                           setImageViewerModal(prev => ({ ...prev, currentUrl: '', previewUrl: '' }));
                           showToast('Foto removida del producto.');
                         }}

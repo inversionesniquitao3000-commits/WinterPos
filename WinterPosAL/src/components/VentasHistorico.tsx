@@ -2170,9 +2170,9 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
       </div>
 
       {activeSubTab === 'ventas' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[580px]">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* LEFT COLUMN: Clean Sales Table */}
-          <div className="lg:col-span-9 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col h-[580px]">
+          <div className="lg:col-span-9 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col h-[calc(100vh-420px)] min-h-[420px]">
             <div className="bg-slate-50 border-b border-slate-200 px-4 py-2 flex flex-wrap justify-between items-center gap-3 flex-shrink-0">
               <div className="flex items-center gap-4 flex-grow">
                 <span className="text-xs font-bold text-slate-500 uppercase tracking-widest flex items-center gap-1.5 font-sans whitespace-nowrap">
@@ -2225,7 +2225,7 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
               itemLabel="facturas"
             />
 
-            <div className="flex-grow overflow-y-auto">
+            <div className="flex-1 min-h-0 overflow-y-auto">
               <table className="w-full border-collapse text-left">
                 <thead className="sticky top-0 z-10 border-b border-slate-200">
                   <tr className="text-slate-500">
@@ -2330,12 +2330,15 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
                   ) : (
                     paginatedSales.map(sale => {
                       const isDev = sale.factura_nro.startsWith('DEV-');
+                      const isPendingSync = Boolean(sale.offlineQueued) || sale.factura_nro.startsWith('CONT-');
                       const isChecked = selectedSaleIds.includes(sale.factura_nro);
                       const isRowActive = activeSelectedSale?.factura_nro === sale.factura_nro;
 
                       let rowBg = 'hover:bg-slate-50/50';
                       if (isRowActive) {
                         rowBg = 'bg-emerald-50/80 font-semibold';
+                      } else if (isPendingSync) {
+                        rowBg = 'bg-amber-50/80 hover:bg-amber-100/70 border-l-4 border-amber-500';
                       } else if (isChecked) {
                         rowBg = 'bg-blue-50/50';
                       } else if (isDev) {
@@ -2372,6 +2375,11 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
                           <td className={`px-3 py-1 font-bold font-mono ${isDev ? 'text-rose-700' : 'text-slate-600'}`}>
                             <div className="flex flex-col">
                               <span>{sale.factura_nro}</span>
+                              {isPendingSync && (
+                                <span className="text-[8.5px] bg-amber-100 text-amber-900 border border-amber-400 px-1.5 py-0.5 rounded font-sans font-black w-fit mt-0.5 animate-pulse">
+                                  ⏳ PENDIENTE SYNC
+                                </span>
+                              )}
                               {sale.tipo_documento === 'NOTA_ENTREGA' ? (
                                 <span className="text-[8.5px] bg-slate-100 text-slate-700 border border-slate-250 px-1 py-0.2 rounded font-sans font-extrabold w-fit mt-0.5">
                                   📄 NOTA ENTREGA
@@ -2495,7 +2503,7 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
           </div>
 
           {/* RIGHT COLUMN: OPERACIONES DE VENTA Panel */}
-          <div className="lg:col-span-3 bg-white border border-slate-200 rounded-xl p-4 shadow-sm flex flex-col justify-between h-[580px]">
+          <div className="lg:col-span-3 bg-white border border-slate-200 rounded-xl p-4 shadow-sm flex flex-col justify-between h-[calc(100vh-420px)] min-h-[420px] overflow-y-auto">
             <div className="space-y-4">
               <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600" />
@@ -2594,9 +2602,9 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
       )}
 
       {activeSubTab === 'cierres' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[580px]">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* LEFT COLUMN: Clean Cierres Table */}
-          <div className="lg:col-span-9 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col h-[580px]">
+          <div className="lg:col-span-9 bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm flex flex-col h-[calc(100vh-420px)] min-h-[420px]">
             <div className="bg-slate-50 border-b border-slate-200 px-4 py-2 flex flex-wrap justify-between items-center gap-3 flex-shrink-0">
               <div className="flex items-center gap-4 flex-grow">
                 <span className="text-xs font-bold text-slate-500 uppercase tracking-widest flex items-center gap-1.5 font-sans whitespace-nowrap">
@@ -2643,7 +2651,7 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
               itemLabel="cierres"
             />
 
-            <div className="flex-grow overflow-y-auto">
+            <div className="flex-1 min-h-0 overflow-y-auto">
               <table className="w-full border-collapse text-left">
                 <thead className="sticky top-0 z-10 border-b border-slate-200">
                   <tr className="text-slate-500">
@@ -2945,7 +2953,7 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
           </div>
 
           {/* RIGHT COLUMN: Operations & Actions Panel (Like Inventory) */}
-          <div className="lg:col-span-3 bg-white border border-slate-200 rounded-xl p-4 shadow-sm flex flex-col justify-between h-[580px] font-sans">
+          <div className="lg:col-span-3 bg-white border border-slate-200 rounded-xl p-4 shadow-sm flex flex-col justify-between h-[calc(100vh-420px)] min-h-[420px] overflow-y-auto font-sans">
             <div className="space-y-4">
               <h3 className="text-xs font-black text-slate-700 uppercase tracking-wider border-b border-slate-100 pb-2.5 flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600" />

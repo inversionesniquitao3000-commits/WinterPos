@@ -11,6 +11,14 @@ const pool = new Pool({
   host: process.env.DB_HOST,
   port: parseInt(process.env.DB_PORT || '5432'),
   database: process.env.DB_DATABASE,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10000,
+  connectionTimeoutMillis: 10000
+});
+
+// Evitar caídas de Node.js por desconexiones inesperadas de PostgreSQL
+pool.on('error', (err) => {
+  console.error('⚠️ [DB Pool] Error en conexión inactiva de PostgreSQL (auto-recuperando):', err.message);
 });
 
 // Test connection

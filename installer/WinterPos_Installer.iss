@@ -362,5 +362,15 @@ begin
 
     EnvFile := ExpandConstant('{app}\backend\.env');
     SaveStringToFile(EnvFile, EnvContent, False);
+
+    // Configurar auto-recuperacion nativa de Windows para PostgreSQL (100% invisible, sin CMD) solo en Servidor Central
+    if ServerRadio.Checked then
+    begin
+      Exec('sc.exe', 'failure postgresql-x64-19 reset= 60 actions= restart/5000/restart/5000/restart/10000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec('sc.exe', 'failure postgresql-x64-18 reset= 60 actions= restart/5000/restart/5000/restart/10000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec('sc.exe', 'failure postgresql-x64-17 reset= 60 actions= restart/5000/restart/5000/restart/10000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec('sc.exe', 'failure postgresql-x64-16 reset= 60 actions= restart/5000/restart/5000/restart/10000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec('sc.exe', 'failure postgresql-x64-15 reset= 60 actions= restart/5000/restart/5000/restart/10000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
   end;
 end;
