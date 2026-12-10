@@ -93,6 +93,9 @@ export default function App() {
   const [backendDbConnected, setBackendDbConnected] = useState<boolean>(true);
   const [isSyncingOfflineQueue, setIsSyncingOfflineQueue] = useState<boolean>(false);
   const isSyncingOfflineRef = useRef<boolean>(false);
+  const prevDbConnectedRef = useRef<boolean>(true);
+  const prevBackendPendingRef = useRef<number>(0);
+  const refreshLiveDataAfterRecoveryRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     const handleFsChange = () => {
@@ -1078,8 +1081,20 @@ export default function App() {
 
         // 0. Actualizar estado de salud de PostgreSQL y cola WAL del servidor
         if (data.dbHealth) {
-          setBackendDbConnected(Boolean(data.dbHealth.dbConnected));
-          setBackendPendingTxCount(Number(data.dbHealth.pendingTxCount || 0));
+          const nextDbConn = Boolean(data.dbHealth.dbConnected);
+          const nextPending = Number(data.dbHealth.pendingTxCount || 0);
+          const recoveredFromDrop = nextDbConn && !prevDbConnectedRef.current;
+          const drainedPending = nextDbConn && prevBackendPendingRef.current > 0 && nextPending < prevBackendPendingRef.current;
+          prevDbConnectedRef.current = nextDbConn;
+          prevBackendPendingRef.current = nextPending;
+          setBackendDbConnected(nextDbConn);
+          setBackendPendingTxCount(nextPending);
+
+          // Refresco automático en vivo (sin F5) cuando el watchdog del servidor recupera la BD o vacía el WAL
+          if (recoveredFromDrop || drainedPending) {
+            console.log('[Sync] Recuperación de PostgreSQL / drenado WAL detectado: refrescando ventas, inventario y correlativo en vivo.');
+            refreshLiveDataAfterRecoveryRef.current();
+          }
         }
 
         // 1. Company config updated from central server
@@ -2177,16 +2192,22 @@ export default function App() {
       };
       setAbonos(prev => [...prev, newAbonoLog]);
 
-      // 3. Persist each payment line separately in the DB
-      await postApiData('/clientes/abono', {
+      // 3. Persist each payment line separately in the DB (idempotente vía client_uuid + WAL si BD caída)
+      const abonoRes = await postApiData('/clientes/abono', {
         id: clientId,
         monto_usd: effectiveUsd,
         monto_ves,
         metodo_pago,
         referencia: referencia || '',
         observacion: observacion || '',
-        usuario_id: currentUser?.id || null
+        usuario_id: currentUser?.id || null,
+        client_uuid: generateClientUuid(),
+        terminal: localStorage.getItem('pos_terminal_name') || 'CAJA_01'
       });
+      if (abonoRes && (abonoRes as any).queued) {
+        setBackendDbConnected(false);
+        setBackendPendingTxCount(prev => prev + 1);
+      }
     }
   };
 
@@ -2515,6 +2536,43 @@ export default function App() {
     });
   };
 
+  // Refresco silencioso completo en vivo tras recuperación de PostgreSQL (reemplaza CONT- por FAC- sin F5)
+  const refreshLiveDataAfterRecovery = () => {
+    fetchLastInvoice();
+    fetch(getApiUrl('/sales'))
+      .then(r => r.ok ? r.json() : null)
+      .then(freshSales => {
+        if (Array.isArray(freshSales)) {
+          setSales(freshSales);
+          // Reconciliar también shiftSales reemplazando facturas provisionales CONT- por su FAC- definitiva
+          const byUuid = new Map<string, any>();
+          for (const fs of freshSales) {
+            if (fs?.client_uuid) byUuid.set(fs.client_uuid, fs);
+          }
+          if (byUuid.size > 0) {
+            setShiftSales(prev => prev.map(s => {
+              const match = s.client_uuid ? byUuid.get(s.client_uuid) : null;
+              return match ? { ...s, id: match.id ?? s.id, factura_nro: match.factura_nro, offlineQueued: false } : s;
+            }));
+          }
+        }
+      })
+      .catch(() => {});
+    fetch(getApiUrl('/productos'))
+      .then(r => r.ok ? r.json() : null)
+      .then(freshProds => { if (Array.isArray(freshProds)) setProducts(freshProds.map(cleanProductObject)); })
+      .catch(() => {});
+    fetch(getApiUrl('/abonos'))
+      .then(r => r.ok ? r.json() : null)
+      .then(freshAbonos => { if (Array.isArray(freshAbonos)) setAbonos(freshAbonos); })
+      .catch(() => {});
+    fetch(getApiUrl('/clientes'))
+      .then(r => r.ok ? r.json() : null)
+      .then(freshClients => { if (Array.isArray(freshClients)) setClients(freshClients); })
+      .catch(() => {});
+  };
+  refreshLiveDataAfterRecoveryRef.current = refreshLiveDataAfterRecovery;
+
   // Worker de Sincronización Offline-First (Store-and-Forward)
   const syncPendingSalesNow = async (triggerDbRecovery = false, isManualClick = false): Promise<{
     synced: boolean;
@@ -2545,7 +2603,7 @@ export default function App() {
       if (triggerDbRecovery || !currentDbConnected || currentServerPending > 0) {
         try {
           const ctrl = new AbortController();
-          const t = setTimeout(() => ctrl.abort(), 10000);
+          const t = setTimeout(() => ctrl.abort(), 20000);
           const recRes = await fetch(getApiUrl('/system/db-recover'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -2559,6 +2617,8 @@ export default function App() {
             serverProcessedCount = Number(recData.processed || 0);
             serviceAccessDenied = Boolean(recData.serviceAccessDenied);
             detectedPgService = recData.detectedPgService || null;
+            prevDbConnectedRef.current = currentDbConnected;
+            prevBackendPendingRef.current = currentServerPending;
             setBackendDbConnected(currentDbConnected);
             setBackendPendingTxCount(currentServerPending);
           }
@@ -2621,16 +2681,7 @@ export default function App() {
       setPendingLocalSalesCount(remainingLocal);
       const justRecovered = currentDbConnected && (wasDisconnected || anySynced || serverProcessedCount > 0);
       if (justRecovered) {
-        fetchLastInvoice();
-        // Refrescar ventas y productos desde PostgreSQL para reemplazar CONT- por FAC- en vivo sin F5
-        fetch(getApiUrl('/sales'))
-          .then(r => r.ok ? r.json() : null)
-          .then(freshSales => { if (Array.isArray(freshSales)) setSales(freshSales); })
-          .catch(() => {});
-        fetch(getApiUrl('/productos'))
-          .then(r => r.ok ? r.json() : null)
-          .then(freshProds => { if (Array.isArray(freshProds)) setProducts(freshProds.map(cleanProductObject)); })
-          .catch(() => {});
+        refreshLiveDataAfterRecovery();
       }
 
       if (isManualClick) {
@@ -2671,12 +2722,12 @@ export default function App() {
   };
 
   useEffect(() => {
-    // Reintento automático cada 12 segundos si hay ventas en respaldo local o si la BD está recuperándose
+    // Reintento automático cada 8 segundos si hay ventas en respaldo local o si la BD está recuperándose
     const workerTimer = setInterval(() => {
       if (getPendingSalesCount() > 0 || backendPendingTxCount > 0 || !backendDbConnected) {
-        syncPendingSalesNow(false);
+        syncPendingSalesNow(!backendDbConnected || backendPendingTxCount > 0);
       }
-    }, 12000);
+    }, 8000);
 
     const handleOnline = () => {
       syncPendingSalesNow(true);

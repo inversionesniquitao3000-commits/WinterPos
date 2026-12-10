@@ -4,7 +4,7 @@ import pg from 'pg';
 import dotenv from 'dotenv';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
-import { initDatabase, startPostgresWindowsService } from './init-db.js';
+import { initDatabase, startPostgresWindowsServiceAsync } from './init-db.js';
 import {
   mockUsers, mockProducts, mockClients, mockTasaHistory, mockConfig
 } from './mockData.js';
@@ -93,6 +93,44 @@ const pgHealth = {
   serviceAccessDenied: false,
   detectedPgService: null
 };
+
+// Simulación segura de caída de BD para pruebas técnicas QA (auto-apagado máximo 5 min)
+let simulatedOutageUntil = 0;
+let simulatedOutageTimer = null;
+
+export function isSimulatedDbOutageActive() {
+  return simulatedOutageUntil > Date.now();
+}
+
+export function setSimulatedDbOutage(enabled, durationSeconds = 300) {
+  if (simulatedOutageTimer) {
+    clearTimeout(simulatedOutageTimer);
+    simulatedOutageTimer = null;
+  }
+  if (enabled) {
+    const secs = Math.min(Math.max(30, Number(durationSeconds) || 300), 600);
+    simulatedOutageUntil = Date.now() + secs * 1000;
+    pgHealth.connected = false;
+    pgHealth.lastError = 'Simulación técnica de caída de BD activa (QA)';
+    pgHealth.lastCheckAt = new Date().toISOString();
+    simulatedOutageTimer = setTimeout(() => {
+      simulatedOutageUntil = 0;
+      simulatedOutageTimer = null;
+      console.log('🧪 [QA Simulación] Tiempo límite alcanzado -> restaurando conexión con PostgreSQL automáticamente.');
+      forceReconnectPostgres().catch(() => {});
+    }, secs * 1000);
+    console.warn(`🧪 [QA Simulación] Corte simulado de BD ACTIVADO por ${secs}s.`);
+    return { active: true, remainingSeconds: secs };
+  } else {
+    simulatedOutageUntil = 0;
+    console.log('🧪 [QA Simulación] Corte simulado DESACTIVADO -> reconectando con PostgreSQL.');
+    return { active: false, remainingSeconds: 0 };
+  }
+}
+
+export function getDataDirPath() {
+  return DATA_DIR;
+}
 
 export function isPgConnectionError(err) {
   if (!err) return false;
@@ -242,9 +280,10 @@ export function enqueuePendingTx(type, payload) {
 }
 
 export function getDbResilienceStatus() {
+  const simActive = isSimulatedDbOutageActive();
   return {
     usePostgres,
-    dbConnected: Boolean(usePostgres && pgHealth.connected),
+    dbConnected: Boolean(usePostgres && pgHealth.connected && !simActive),
     reconnecting: pgHealth.reconnecting,
     flushingQueue: pgHealth.flushingQueue,
     pendingTxCount: getPendingTxCount(),
@@ -253,8 +292,92 @@ export function getDbResilienceStatus() {
     lastCheckAt: pgHealth.lastCheckAt,
     lastRecoveredAt: pgHealth.lastRecoveredAt,
     serviceAccessDenied: pgHealth.serviceAccessDenied,
-    detectedPgService: pgHealth.detectedPgService
+    detectedPgService: pgHealth.detectedPgService,
+    simulatedOutageActive: simActive,
+    simulatedOutageRemainingSec: simActive ? Math.max(0, Math.ceil((simulatedOutageUntil - Date.now()) / 1000)) : 0
   };
+}
+
+export function getPoolDiagnostics() {
+  return {
+    max: 50,
+    totalCount: pool ? pool.totalCount : 0,
+    idleCount: pool ? pool.idleCount : 0,
+    waitingCount: pool ? pool.waitingCount : 0,
+    initialized: Boolean(pool)
+  };
+}
+
+export function getWalDetails() {
+  const pending = readPendingTxEntries();
+  let dead = [];
+  try {
+    if (fs.existsSync(PENDING_TX_DEADLETTER_FILE)) {
+      const raw = fs.readFileSync(PENDING_TX_DEADLETTER_FILE, 'utf8');
+      dead = raw.split(/\r?\n/).filter(l => l.trim()).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    }
+  } catch (_) {}
+  return {
+    pendingCount: pending.length,
+    pendingEntries: pending.slice(-20).map(e => ({
+      txId: e.txId,
+      client_uuid: e.client_uuid,
+      type: e.type,
+      enqueuedAt: e.enqueuedAt,
+      factura_nro: e.responsePreview?.factura_nro || e.payload?.factura_nro || null,
+      total_usd: e.payload?.total_usd ?? e.payload?.montoUsd ?? null
+    })),
+    deadLetterCount: dead.length,
+    deadLetterEntries: dead.slice(-10).map(e => ({
+      txId: e.txId,
+      type: e.type,
+      failedAt: e.failedAt,
+      reason: e.deadLetterReason
+    }))
+  };
+}
+
+export async function retryDeadLetterEntries() {
+  let dead = [];
+  try {
+    if (fs.existsSync(PENDING_TX_DEADLETTER_FILE)) {
+      const raw = fs.readFileSync(PENDING_TX_DEADLETTER_FILE, 'utf8');
+      dead = raw.split(/\r?\n/).filter(l => l.trim()).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    }
+  } catch (_) {}
+  if (dead.length === 0) return { retried: 0, flushed: 0, remaining: getPendingTxCount() };
+  const existing = readPendingTxEntries();
+  const cleaned = dead.map(({ deadLetterReason, failedAt, ...rest }) => rest);
+  writePendingTxEntriesAtomic([...existing, ...cleaned]);
+  try { fs.writeFileSync(PENDING_TX_DEADLETTER_FILE, '', 'utf8'); } catch (_) {}
+  const flushRes = await flushPendingTransactions();
+  return { retried: cleaned.length, flushed: flushRes.processed, remaining: flushRes.remaining };
+}
+
+export async function testDbLatencyAndInfo() {
+  if (isSimulatedDbOutageActive()) {
+    return { ok: false, latencyMs: null, dataDirectory: null, version: null, error: 'Simulación técnica de caída de BD activa' };
+  }
+  if (!pool) {
+    return { ok: false, latencyMs: null, dataDirectory: null, version: null, error: 'Pool de PostgreSQL no inicializado' };
+  }
+  const t0 = Date.now();
+  try {
+    const [pingRes, dirRes, verRes] = await Promise.all([
+      pool.query('SELECT 1 AS ok'),
+      pool.query('SHOW data_directory').catch(() => ({ rows: [] })),
+      pool.query('SELECT version()').catch(() => ({ rows: [] }))
+    ]);
+    const latencyMs = Date.now() - t0;
+    return {
+      ok: pingRes.rowCount > 0,
+      latencyMs,
+      dataDirectory: dirRes.rows?.[0]?.data_directory || null,
+      version: (verRes.rows?.[0]?.version || '').split(',')[0] || null
+    };
+  } catch (err) {
+    return { ok: false, latencyMs: null, dataDirectory: null, version: null, error: extractReadablePgError(err) };
+  }
 }
 
 function createPgPoolIfNeeded() {
@@ -267,7 +390,7 @@ function createPgPoolIfNeeded() {
       database: process.env.DB_DATABASE || 'Winter',
       max: 50,
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000,
+      connectionTimeoutMillis: 8000,
       statement_timeout: 30000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000
@@ -280,6 +403,17 @@ function createPgPoolIfNeeded() {
     });
   }
   return pool;
+}
+
+function recreatePgPool() {
+  const oldPool = pool;
+  pool = null;
+  if (oldPool) {
+    try {
+      oldPool.end().catch(() => {});
+    } catch (_) {}
+  }
+  return createPgPoolIfNeeded();
 }
 
 async function runSchemaMigrationsOnClient(client) {
@@ -373,6 +507,8 @@ async function runSchemaMigrationsOnClient(client) {
     ALTER TABLE IF EXISTS Pagos_Venta DROP CONSTRAINT IF EXISTS pagos_venta_metodo_pago_check;
     ALTER TABLE IF EXISTS Abonos DROP CONSTRAINT IF EXISTS abonos_metodo_pago_check;
     ALTER TABLE IF EXISTS Abonos ADD COLUMN IF NOT EXISTS caja_id INT REFERENCES Cajas_Apertura_Cierre(id) ON DELETE SET NULL;
+    ALTER TABLE IF EXISTS Abonos ADD COLUMN IF NOT EXISTS client_uuid VARCHAR(64);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_abonos_client_uuid_unique ON Abonos(client_uuid) WHERE client_uuid IS NOT NULL;
     ALTER TABLE IF EXISTS Usuarios ADD COLUMN IF NOT EXISTS clave VARCHAR(100) DEFAULT 'admin*';
     ALTER TABLE IF EXISTS Usuarios ADD COLUMN IF NOT EXISTS huella_template TEXT;
     ALTER TABLE IF EXISTS Usuarios ADD COLUMN IF NOT EXISTS huella_dedo VARCHAR(50);
@@ -729,32 +865,16 @@ async function runSchemaMigrationsOnClient(client) {
   schemaMigrated = true;
 }
 
-export async function connectAndInitializePostgres(options = {}) {
-  const { tryStartService = false } = options;
-  if (pgHealth.reconnecting) return Boolean(usePostgres && pgHealth.connected);
-  pgHealth.reconnecting = true;
+let activeReconnectPromise = null;
+
+async function testPoolConnectionAndMigrate(forceRecreate = false) {
+  if (forceRecreate || !pool) {
+    recreatePgPool();
+  }
+  process.env.PGTZ = sysTimeZone;
+
   let client = null;
   try {
-    if (tryStartService && !isSecondaryTerminalDb) {
-      const now = Date.now();
-      const forceNow = Boolean(options.forceStartService);
-      if (forceNow || now - pgHealth.lastServiceStartAttemptAt > 20000) {
-        pgHealth.lastServiceStartAttemptAt = now;
-        const svcRes = startPostgresWindowsService();
-        if (svcRes && typeof svcRes === 'object') {
-          pgHealth.serviceAccessDenied = Boolean(svcRes.accessDenied);
-          if (svcRes.serviceName) pgHealth.detectedPgService = svcRes.serviceName;
-        }
-      }
-    }
-
-    if (!schemaMigrated) {
-      await initDatabase();
-    }
-
-    createPgPoolIfNeeded();
-    process.env.PGTZ = sysTimeZone;
-
     client = await pool.connect();
     await client.query(`SET TIME ZONE '${sysTimeZone}'`).catch(() => { });
 
@@ -766,49 +886,114 @@ export async function connectAndInitializePostgres(options = {}) {
       await client.query('SELECT 1');
     }
 
-    const wasOffline = !pgHealth.connected || !usePostgres;
-    usePostgres = true;
-    pgHealth.connected = true;
-    pgHealth.consecutiveFailures = 0;
-    pgHealth.lastError = null;
-    pgHealth.serviceAccessDenied = false;
-    pgHealth.lastCheckAt = new Date().toISOString();
-
-    if (wasOffline) {
-      pgHealth.lastRecoveredAt = new Date().toISOString();
-      console.log('✅ [Auto-Recuperación] Conexión con PostgreSQL restablecida y operativa.');
-    }
-
     client.release();
     client = null;
-
-    // Automatically populate PostgreSQL with sales, closures and transactions if Ventas table is empty
-    await syncJsonBackupsToPostgresIfEmpty();
-
-    // Drenar automáticamente cualquier transacción pendiente en pending_tx.jsonl
-    if (getPendingTxCount() > 0) {
-      setTimeout(() => {
-        flushPendingTransactions().catch(() => {});
-      }, 300);
-    }
-
     return true;
   } catch (err) {
     if (client) {
       try { client.release(true); } catch (_) {}
     }
-    markPostgresDegraded(err);
-    if (!schemaMigrated) {
-      console.warn('⚠️ No se pudo conectar a PostgreSQL al iniciar. Activado modo Contingencia + Watchdog de auto-recuperación.');
-      console.warn('Detalle del error:', err.message);
-      usePostgres = false;
-    } else {
-      console.warn('⚠️ [Auto-Recuperación] PostgreSQL aún no responde:', err.message);
-    }
-    return false;
-  } finally {
-    pgHealth.reconnecting = false;
+    throw err;
   }
+}
+
+export async function connectAndInitializePostgres(options = {}) {
+  const { tryStartService = false, forceStartService = false, forceRecreatePool = false } = options;
+  if (isSimulatedDbOutageActive()) {
+    pgHealth.connected = false;
+    return false;
+  }
+
+  // Si ya hay una reconexión en curso, esperar esa misma promesa en vez de retornar false prematuramente
+  if (activeReconnectPromise) {
+    return activeReconnectPromise;
+  }
+
+  activeReconnectPromise = (async () => {
+    pgHealth.reconnecting = true;
+    try {
+      // 1. Si no se migró el esquema aún, asegurar BD inicial
+      if (!schemaMigrated) {
+        await initDatabase();
+      }
+
+      // 2. Intentar conexión directa primero (<50ms si PostgreSQL ya está corriendo)
+      // Si veníamos degradados o se pidió forzar, recrear pool limpio para purgar sockets muertos
+      const shouldRecreateNow = forceRecreatePool || !pgHealth.connected || pgHealth.consecutiveFailures >= 1;
+      let connectedOk = false;
+      let firstErr = null;
+
+      try {
+        connectedOk = await testPoolConnectionAndMigrate(shouldRecreateNow);
+      } catch (err) {
+        firstErr = err;
+      }
+
+      // 3. Si falló la conexión directa y corresponde intentar levantar el servicio de Windows (asíncrono, sin congelar Node)
+      if (!connectedOk && tryStartService && !isSecondaryTerminalDb && isPgConnectionError(firstErr)) {
+        const now = Date.now();
+        if (forceStartService || now - pgHealth.lastServiceStartAttemptAt > 15000) {
+          pgHealth.lastServiceStartAttemptAt = now;
+          const svcRes = await startPostgresWindowsServiceAsync();
+          if (svcRes && typeof svcRes === 'object') {
+            pgHealth.serviceAccessDenied = Boolean(svcRes.accessDenied);
+            if (svcRes.serviceName) pgHealth.detectedPgService = svcRes.serviceName;
+            if (svcRes.started) {
+              // Dar breve respiro si acaba de arrancar el servicio y recrear pool limpio
+              if (!svcRes.alreadyRunning) {
+                await new Promise(r => setTimeout(r, 1500));
+              }
+              connectedOk = await testPoolConnectionAndMigrate(true);
+            }
+          }
+        }
+      }
+
+      if (!connectedOk) {
+        throw firstErr || new Error('No se pudo establecer conexión con PostgreSQL');
+      }
+
+      const wasOffline = !pgHealth.connected || !usePostgres;
+      usePostgres = true;
+      pgHealth.connected = true;
+      pgHealth.consecutiveFailures = 0;
+      pgHealth.lastError = null;
+      pgHealth.serviceAccessDenied = false;
+      pgHealth.lastCheckAt = new Date().toISOString();
+
+      if (wasOffline) {
+        pgHealth.lastRecoveredAt = new Date().toISOString();
+        console.log('✅ [Auto-Recuperación] Conexión con PostgreSQL restablecida y operativa.');
+      }
+
+      // Automatically populate PostgreSQL with sales, closures and transactions if Ventas table is empty
+      await syncJsonBackupsToPostgresIfEmpty();
+
+      // Drenar automáticamente cualquier transacción pendiente en pending_tx.jsonl
+      if (getPendingTxCount() > 0 && !pgHealth.flushingQueue) {
+        setTimeout(() => {
+          flushPendingTransactions().catch(() => {});
+        }, 150);
+      }
+
+      return true;
+    } catch (err) {
+      markPostgresDegraded(err);
+      if (!schemaMigrated) {
+        console.warn('⚠️ No se pudo conectar a PostgreSQL al iniciar. Activado modo Contingencia + Watchdog de auto-recuperación.');
+        console.warn('Detalle del error:', extractReadablePgError(err));
+        usePostgres = false;
+      } else {
+        console.warn('⚠️ [Auto-Recuperación] PostgreSQL aún no responde:', extractReadablePgError(err));
+      }
+      return false;
+    } finally {
+      pgHealth.reconnecting = false;
+      activeReconnectPromise = null;
+    }
+  })();
+
+  return activeReconnectPromise;
 }
 
 export async function flushPendingTransactions() {
@@ -841,6 +1026,13 @@ export async function flushPendingTransactions() {
           );
         } else if (entry.type === 'cierre') {
           await cerrarCaja({ ...entry.payload, _fromWalFlush: true });
+        } else if (entry.type === 'abono') {
+          const p = entry.payload;
+          await registerAbono(
+            p.clientId, p.montoUsd, p.montoVes, p.metodoPago,
+            p.referencia, p.observacion, p.usuarioId,
+            { client_uuid: entry.client_uuid, terminal: p.terminal, _fromWalFlush: true }
+          );
         }
         processed++;
       } catch (txErr) {
@@ -869,7 +1061,7 @@ export async function flushPendingTransactions() {
 }
 
 export async function forceReconnectPostgres() {
-  const ok = await connectAndInitializePostgres({ tryStartService: true, forceStartService: true });
+  const ok = await connectAndInitializePostgres({ tryStartService: true, forceStartService: true, forceRecreatePool: true });
   let flushRes = { processed: 0, remaining: getPendingTxCount() };
   if (ok && flushRes.remaining > 0) {
     flushRes = await flushPendingTransactions();
@@ -889,10 +1081,14 @@ export function startPostgresWatchdog() {
   pgWatchdogTimer = setInterval(async () => {
     watchdogTickCounter++;
     try {
-      // 1. Si PostgreSQL figura caído o nunca logró conectar al inicio -> intentar auto-recuperación
+      if (isSimulatedDbOutageActive()) return;
+      // 1. Si PostgreSQL figura caído o nunca logró conectar al inicio -> intentar auto-recuperación con pool fresco
       if (!usePostgres || !pgHealth.connected) {
         const shouldTryStartSvc = !isSecondaryTerminalDb && pgHealth.consecutiveFailures >= 1;
-        await connectAndInitializePostgres({ tryStartService: shouldTryStartSvc });
+        const recovered = await connectAndInitializePostgres({ tryStartService: shouldTryStartSvc, forceRecreatePool: true });
+        if (recovered && getPendingTxCount() > 0 && !pgHealth.flushingQueue) {
+          await flushPendingTransactions();
+        }
         return;
       }
 
@@ -902,24 +1098,28 @@ export function startPostgresWatchdog() {
         return;
       }
 
-      // 3. Heartbeat ligero cada 30 segundos (cada 3 ticks de 10s) para detectar caídas silenciosas
+      // 3. Heartbeat ligero cada ~24 segundos (cada 3 ticks de 8s) con timeout de 5s para detectar sockets congelados
       if (watchdogTickCounter % 3 === 0 && pool) {
         try {
-          await pool.query('SELECT 1');
+          await Promise.race([
+            pool.query('SELECT 1'),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Connection timeout (watchdog heartbeat 5s)')), 5000))
+          ]);
           pgHealth.connected = true;
           pgHealth.consecutiveFailures = 0;
           pgHealth.lastCheckAt = new Date().toISOString();
         } catch (pingErr) {
           if (isPgConnectionError(pingErr)) {
-            console.warn('⚠️ [Watchdog PG] Latido fallido, activando auto-recuperación:', pingErr.message);
+            console.warn('⚠️ [Watchdog PG] Latido fallido, reciclando pool y activando auto-recuperación:', extractReadablePgError(pingErr));
             markPostgresDegraded(pingErr);
+            recreatePgPool();
           }
         }
       }
     } catch (_) {
       // Watchdog nunca debe romper el event loop
     }
-  }, 10000);
+  }, 8000);
 }
 
 // Arranque inicial + activación permanente del Watchdog de auto-recuperación
@@ -2202,15 +2402,26 @@ export async function getAbonos() {
   return readJsonFile('abonos.json', []);
 }
 
-export async function registerAbono(clientId, montoUsd, montoVes, metodoPago = 'Efectivo$', referencia = '', observacion = '', usuarioId = null) {
+export async function registerAbono(clientId, montoUsd, montoVes, metodoPago = 'Efectivo$', referencia = '', observacion = '', usuarioId = null, options = {}) {
+  const { client_uuid: incomingUuid = null, terminal = null, _fromWalFlush = false } = options || {};
+  const clientUuid = (incomingUuid && String(incomingUuid).trim()) || crypto.randomUUID();
   let clientNombre = '';
   let clientDoc = '';
   const parsedId = parseInt(clientId) || 0;
   const numUsd = parseFloat(montoUsd || '0');
   const numVes = parseFloat(montoVes || '0');
 
-  if (usePostgres) {
+  if (usePostgres && pgHealth.connected && pool) {
     try {
+      // Idempotencia: si este abono ya fue procesado anteriormente por WAL, no duplicar
+      if (incomingUuid) {
+        const dupRes = await pool.query('SELECT id FROM Abonos WHERE client_uuid = $1 LIMIT 1', [clientUuid]);
+        if (dupRes.rowCount > 0) {
+          console.log(`🛡️ [Abonos] Abono idempotente ya registrado (${clientUuid}).`);
+          return true;
+        }
+      }
+
       const res = await pool.query(
         'SELECT id, nombre, cedula_rif, limite_credito, credito_disponible FROM Clientes WHERE id = $1 OR CAST(id AS TEXT) = $2 OR cedula_rif = $2 LIMIT 1',
         [parsedId, String(clientId)]
@@ -2234,36 +2445,37 @@ export async function registerAbono(clientId, montoUsd, montoVes, metodoPago = '
           await pool.query('UPDATE Clientes SET credito_disponible = $1 WHERE id = $2', [nextCredito, realClientId]);
         }
 
+        // Determine active caja_id for this abono strictly for this user
+        let abonoCajaId = null;
         try {
-          // Determine active caja_id for this abono strictly for this user
-          let abonoCajaId = null;
-          try {
-            if (usuarioId && usuarioId > 0) {
-              const sysConfig = await getCompanyConfig();
-              const compartirApertura = sysConfig.compartir_apertura_caja !== false;
-              let abonoCajaRes;
-              if (compartirApertura) {
-                abonoCajaRes = await pool.query(
-                  "SELECT id FROM Cajas_Apertura_Cierre WHERE estatus = 'Abierta' AND usuario_id = $1 ORDER BY id DESC LIMIT 1",
-                  [usuarioId]
-                );
-              } else {
-                abonoCajaRes = await pool.query(
-                  "SELECT id FROM Cajas_Apertura_Cierre WHERE estatus = 'Abierta' AND usuario_id = $1 AND (estacion_nombre = $2 OR $2 IS NULL) ORDER BY id DESC LIMIT 1",
-                  [usuarioId, terminal || null]
-                );
-              }
-              if (abonoCajaRes && abonoCajaRes.rowCount > 0) abonoCajaId = abonoCajaRes.rows[0].id;
+          if (usuarioId && usuarioId > 0) {
+            const sysConfig = await getCompanyConfig();
+            const compartirApertura = sysConfig.compartir_apertura_caja !== false;
+            let abonoCajaRes;
+            if (compartirApertura) {
+              abonoCajaRes = await pool.query(
+                "SELECT id FROM Cajas_Apertura_Cierre WHERE estatus = 'Abierta' AND usuario_id = $1 ORDER BY id DESC LIMIT 1",
+                [usuarioId]
+              );
+            } else {
+              abonoCajaRes = await pool.query(
+                "SELECT id FROM Cajas_Apertura_Cierre WHERE estatus = 'Abierta' AND usuario_id = $1 AND (estacion_nombre = $2 OR $2 IS NULL) ORDER BY id DESC LIMIT 1",
+                [usuarioId, terminal || null]
+              );
             }
-          } catch (_) { }
+            if (abonoCajaRes && abonoCajaRes.rowCount > 0) abonoCajaId = abonoCajaRes.rows[0].id;
+          }
+        } catch (_) { }
 
+        try {
           await pool.query(
-            `INSERT INTO Abonos (cliente_id, usuario_id, caja_id, monto_usd, monto_ves, metodo_pago, numero_referencia, observacion, fecha)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)`,
-            [realClientId, usuarioId || null, abonoCajaId, amountUSD, numVes, metodoPago, referencia || null, observacion || null]
+            `INSERT INTO Abonos (cliente_id, usuario_id, caja_id, monto_usd, monto_ves, metodo_pago, numero_referencia, observacion, client_uuid, fecha)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP)`,
+            [realClientId, usuarioId || null, abonoCajaId, amountUSD, numVes, metodoPago, referencia || null, observacion || null, clientUuid]
           );
           console.log(`✅ [Abonos] Abono registrado en PostgreSQL — Cliente: ${clientNombre} (ID ${realClientId}) | $${amountUSD} / Bs ${numVes} | Método: ${metodoPago}`);
         } catch (dbErr) {
+          if (isPgConnectionError(dbErr)) throw dbErr;
           console.error('❌ Error al insertar abono en tabla Abonos:', dbErr.message);
         }
 
@@ -2297,38 +2509,31 @@ export async function registerAbono(clientId, montoUsd, montoVes, metodoPago = '
         return true;
       } else {
         console.warn(`⚠️ [Abonos] Cliente no encontrado en PostgreSQL con ID/Cédula: ${clientId}`);
+        return false;
       }
     } catch (err) {
-      console.error('Error en registerAbono (Postgres):', err.message);
-    }
-  } else {
-    const clients = readJsonFile('clients.json', mockClients);
-    const idx = clients.findIndex(c => c.id === clientId || c.id === parseInt(clientId) || c.cedula_rif === String(clientId));
-    if (idx !== -1) {
-      clientNombre = clients[idx].nombre;
-      clientDoc = clients[idx].cedula_rif;
-      if (amountUSD > 0) {
-        clients[idx].saldo_pendiente = Math.max(0, clients[idx].saldo_pendiente - amountUSD);
-        clients[idx].credito_disponible = Math.min(clients[idx].limite_credito, clients[idx].credito_disponible + amountUSD);
+      if (isPgConnectionError(err)) {
+        markPostgresDegraded(err);
+        if (_fromWalFlush) throw err;
+        return enqueuePendingTx('abono', {
+          clientId, montoUsd: numUsd, montoVes: numVes, metodoPago,
+          referencia, observacion, usuarioId, terminal, client_uuid: clientUuid
+        });
       }
-      writeJsonFile('clients.json', clients);
-
-      const abonos = readJsonFile('abonos.json', []);
-      abonos.push({
-        id: Date.now(),
-        cliente_id: clients[idx].id,
-        nombre: clientNombre,
-        cedula_rif: clientDoc,
-        monto: montoUsd || 0,
-        monto_ves: montoVes || 0,
-        metodo_pago: metodoPago,
-        referencia: referencia || undefined,
-        observacion: observacion || undefined,
-        fecha: getLocalISODateString()
-      });
-      writeJsonFile('abonos.json', abonos);
-      return true;
+      console.error('Error en registerAbono (Postgres):', err.message);
+      return false;
     }
+  }
+
+  // PostgreSQL temporalmente desconectado -> resguardar abono en cola WAL para subida automática
+  if (!_fromWalFlush && isPostgresConfigured) {
+    return enqueuePendingTx('abono', {
+      clientId, montoUsd: numUsd, montoVes: numVes, metodoPago,
+      referencia, observacion, usuarioId, terminal, client_uuid: clientUuid
+    });
+  }
+  if (_fromWalFlush) {
+    throw new Error('PostgreSQL no conectado durante drenado WAL de abono');
   }
   return false;
 }
@@ -6208,8 +6413,10 @@ export async function saveProductsBulk(products) {
 // MASTER PASS & INVERSIONES DE ACCIONISTAS
 // ==========================================
 
+let cachedMasterPass = null;
+
 export async function getMasterPass() {
-  if (usePostgres) {
+  if (usePostgres && pgHealth.connected && pool && !isSimulatedDbOutageActive()) {
     try {
       // Get current master_pass from DB; if NULL set default '1234'
       const res = await pool.query('SELECT id, master_pass FROM Configuracion_Empresa ORDER BY id DESC LIMIT 1');
@@ -6218,9 +6425,11 @@ export async function getMasterPass() {
         if (!row.master_pass) {
           // First time: set default
           await pool.query('UPDATE Configuracion_Empresa SET master_pass = $1 WHERE id = $2', ['1234', row.id]);
+          cachedMasterPass = '1234';
           return '1234';
         }
-        return String(row.master_pass);
+        cachedMasterPass = String(row.master_pass);
+        return cachedMasterPass;
       }
       // If no config row at all, insert initial row
       let initName = 'Mi Comercio C.A.';
@@ -6278,7 +6487,10 @@ export async function saveMasterPass(newPass) {
 
 export async function verifyMasterPass(enteredPass) {
   const currentPass = await getMasterPass();
-  return String(enteredPass || '').trim() === String(currentPass || '').trim();
+  const entered = String(enteredPass || '').trim();
+  if (entered === String(currentPass || '').trim()) return true;
+  if (cachedMasterPass && entered === String(cachedMasterPass).trim()) return true;
+  return false;
 }
 
 export async function getAccionistas() {

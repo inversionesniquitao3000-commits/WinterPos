@@ -1,0 +1,12 @@
+{
+  "payload": {
+    "cliente": "Inversiones Niquitao Arturo Blanco",
+    "rif": "J-",
+    "hwid": "*",
+    "terminales": "ILIMITADO",
+    "fechaEmision": "2026-12-08",
+    "fechaExpiracion": "VITALICIA",
+    "tipo": "VITALICIA"
+  },
+  "signature": "8da9e007588f5c8ddac5251bd8a3c787ec4944d49391d328ac5f5a4471002c4a342b3170221fcf665e096031afccdc4b381124f346f48ccd0964ab24be7cbb2e6f31c97cb4178d977368cccccddce45e20a6483d07242cd48b80852bae98611d12bec3feba522d40ab0ce8df4332a80ed1b51d2b0c7a694cf9dfbdc88ac87742373cc5fba81ff38aca2ca66b625438d3bc7630be5c177a087e6b9dfad5fc6d226ec0cfdbd2f08305cdc624012237f4e251654cd91c56a51879345b81208a3412984a7097db766700a78b432b32a74e73282ab00567fca19994ab5273389da43b8719de1b2e7d6430ae52ed0bb2c77cd1f97dfc69ec3e578108eb79f9170a90e9"
+}

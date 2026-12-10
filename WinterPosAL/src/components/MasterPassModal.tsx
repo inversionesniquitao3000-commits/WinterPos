@@ -6,7 +6,7 @@ import { checkBiometricReaderStatus, captureBiometricFingerprint } from '../biom
 interface MasterPassModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (authToken?: string) => void;
 }
 
 export const MasterPassModal: React.FC<MasterPassModalProps> = ({
@@ -69,7 +69,7 @@ export const MasterPassModal: React.FC<MasterPassModalProps> = ({
             authCompletedRef.current = true;
             setBioFeedback(`✅ ${data.message || 'Autorización concedida'}`);
             setTimeout(() => {
-              if (isMountedRef.current) onSuccess();
+              if (isMountedRef.current) onSuccess(data.adminToken || undefined);
             }, 250);
             break;
           } else {
@@ -171,8 +171,9 @@ export const MasterPassModal: React.FC<MasterPassModalProps> = ({
       const data = await res.json().catch(() => ({ success: false, message: 'Error del servidor.' }));
       if (res.ok && data.success) {
         authCompletedRef.current = true;
+        const verifiedPass = pass.trim();
         setPass('');
-        onSuccess();
+        onSuccess(data.adminToken || verifiedPass);
       } else {
         setErrorMsg(data.message || data.error || 'Clave Master Pass incorrecta.');
       }

@@ -25,8 +25,23 @@ import {
   saveBdvMovements, getBdvMovements, validateBdvPayment, reconcileShiftPagoMovilDb,
   getPagoMovilConfigDb, savePagoMovilConfigDb,
   unpackBultoToDetal, getCombos, saveCombo, deleteCombo, saveBultoVinculo, getInventoryAbcReport,
-  getDbResilienceStatus, forceReconnectPostgres, flushPendingTransactions
+  getDbResilienceStatus, forceReconnectPostgres, flushPendingTransactions,
+  setSimulatedDbOutage, isSimulatedDbOutageActive, getPoolDiagnostics,
+  getWalDetails, retryDeadLetterEntries, testDbLatencyAndInfo, getDataDirPath
 } from './db-store.js';
+import {
+  getFullSystemDiagnostics,
+  controlPostgresService,
+  applyPower247,
+  applyDefenderExclusions,
+  applyFirewallRules,
+  configureWindowsServicesAndRecovery,
+  setDesktopShortcutRunAsAdmin,
+  scheduleNodeBackendRestart,
+  runFullAutoSetup,
+  runIntegrityHealthTest,
+  pushDiagnosticLog
+} from './system-diagnostics-service.js';
 
 import { 
   parseBdvStatementText, 
@@ -765,6 +780,197 @@ app.post('/api/system/db-recover', async (req, res) => {
   }
 });
 
+// =========================================================================
+// CENTRO TÉCNICO Y DIAGNÓSTICO DE SISTEMA (SOLO ADMINISTRADOR + MASTER PASS)
+// =========================================================================
+const ADMIN_SESSION_TOKENS = new Map();
+function issueAdminSessionToken() {
+  const token = 'adm_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 12);
+  ADMIN_SESSION_TOKENS.set(token, Date.now() + 8 * 60 * 60 * 1000);
+  return token;
+}
+function isValidAdminSessionToken(token) {
+  if (!token || typeof token !== 'string') return false;
+  const exp = ADMIN_SESSION_TOKENS.get(token.trim());
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    ADMIN_SESSION_TOKENS.delete(token.trim());
+    return false;
+  }
+  return true;
+}
+
+async function requireAdminMasterPass(req, res, next) {
+  try {
+    const adminToken = req.headers['x-admin-token'] || req.body?.adminToken || '';
+    if (isValidAdminSessionToken(String(adminToken))) {
+      return next();
+    }
+    const entered = req.headers['x-master-pass'] || req.body?.masterPass || req.query?.masterPass || '';
+    const ok = await verifyMasterPass(entered);
+    if (!ok) {
+      return res.status(401).json({ success: false, error: 'MASTER_PASS_INVALID', message: 'Clave Maestra inválida o requerida para operaciones técnicas.' });
+    }
+    next();
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+app.get('/api/admin/system/diagnostics', requireAdminMasterPass, async (req, res) => {
+  try {
+    const snapshot = await getFullSystemDiagnostics({
+      poolDiag: getPoolDiagnostics(),
+      dbHealth: getDbResilienceStatus(),
+      walDetails: getWalDetails(),
+      localIp: getLocalIpAddress(),
+      testDbLatencyAndInfo
+    });
+    res.json({ success: true, ...snapshot });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/postgres', requireAdminMasterPass, async (req, res) => {
+  try {
+    const action = String(req.body?.action || '').toLowerCase();
+    const result = await controlPostgresService(action);
+    if (result.ok && (action === 'start' || action === 'restart')) {
+      await new Promise(r => setTimeout(r, 1200));
+      const recovery = await forceReconnectPostgres();
+      return res.json({ success: true, ...result, recovery });
+    }
+    if (result.ok && action === 'stop') {
+      await testDbLatencyAndInfo().catch(() => {});
+    }
+    res.json({ success: Boolean(result.ok), ...result, dbHealth: getDbResilienceStatus() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/node/restart', requireAdminMasterPass, async (req, res) => {
+  try {
+    const result = await scheduleNodeBackendRestart();
+    res.json({ success: Boolean(result.ok), ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/simulate-db-outage', requireAdminMasterPass, async (req, res) => {
+  try {
+    const enabled = Boolean(req.body?.enabled);
+    const durationSeconds = Number(req.body?.durationSeconds || 300);
+    const simState = setSimulatedDbOutage(enabled, durationSeconds);
+    pushDiagnosticLog('warn', enabled ? `[QA] Simulación de caída de BD activada (${simState.remainingSeconds}s)` : '[QA] Simulación de caída de BD desactivada');
+    let recovery = null;
+    if (!enabled) {
+      recovery = await forceReconnectPostgres();
+    }
+    res.json({
+      success: true,
+      simulatedOutage: simState,
+      recovery,
+      dbHealth: getDbResilienceStatus()
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/wal/flush', requireAdminMasterPass, async (req, res) => {
+  try {
+    if (isSimulatedDbOutageActive()) {
+      return res.status(400).json({ success: false, message: 'Desactiva primero la Simulación de Caída de BD para sincronizar el WAL.' });
+    }
+    const recovery = await forceReconnectPostgres();
+    res.json({ success: recovery.dbConnected, ...recovery, wal: getWalDetails() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/wal/retry-deadletter', requireAdminMasterPass, async (req, res) => {
+  try {
+    const result = await retryDeadLetterEntries();
+    res.json({ success: true, ...result, wal: getWalDetails() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/health-test', requireAdminMasterPass, async (req, res) => {
+  try {
+    const report = await runIntegrityHealthTest({
+      testDbLatencyAndInfo,
+      dataDir: getDataDirPath(),
+      walDetails: getWalDetails()
+    });
+    res.json({ success: true, ...report });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/setup/power', requireAdminMasterPass, async (req, res) => {
+  try {
+    const result = await applyPower247();
+    res.json({ success: Boolean(result.ok), ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/setup/defender', requireAdminMasterPass, async (req, res) => {
+  try {
+    const liveDb = await testDbLatencyAndInfo().catch(() => ({}));
+    const result = await applyDefenderExclusions(liveDb?.dataDirectory || null);
+    res.json({ success: Boolean(result.ok), ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/setup/firewall', requireAdminMasterPass, async (req, res) => {
+  try {
+    const result = await applyFirewallRules();
+    res.json({ success: Boolean(result.ok), ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/setup/services', requireAdminMasterPass, async (req, res) => {
+  try {
+    const result = await configureWindowsServicesAndRecovery();
+    res.json({ success: Boolean(result.ok), ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/setup/shortcut-admin', requireAdminMasterPass, async (req, res) => {
+  try {
+    const enabled = Boolean(req.body?.enabled);
+    const result = await setDesktopShortcutRunAsAdmin(enabled);
+    res.json({ success: Boolean(result.ok), ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/system/setup/all', requireAdminMasterPass, async (req, res) => {
+  try {
+    const liveDb = await testDbLatencyAndInfo().catch(() => ({}));
+    const result = await runFullAutoSetup(liveDb?.dataDirectory || null);
+    res.json({ success: Boolean(result.ok), ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.get('/api/config', async (req, res) => {
   const config = await getCompanyConfig();
   res.json(config);
@@ -901,9 +1107,12 @@ app.post('/api/clientes/bulk', async (req, res) => {
 });
 
 app.post('/api/clientes/abono', async (req, res) => {
-  const { id, monto_usd, monto_ves, metodo_pago, referencia, observacion, usuario_id } = req.body;
-  const success = await registerAbono(id, monto_usd || 0, monto_ves || 0, metodo_pago, referencia || '', observacion || '', usuario_id || null);
-  res.json({ success });
+  const { id, monto_usd, monto_ves, metodo_pago, referencia, observacion, usuario_id, client_uuid, terminal } = req.body || {};
+  const result = await registerAbono(id, monto_usd || 0, monto_ves || 0, metodo_pago, referencia || '', observacion || '', usuario_id || null, { client_uuid, terminal });
+  if (result && typeof result === 'object' && result.queued) {
+    return res.status(202).json({ success: true, queued: true, offlineQueued: true, client_uuid: result.client_uuid });
+  }
+  res.json({ success: Boolean(result) });
 });
 
 app.get('/api/abonos', async (req, res) => {
@@ -2503,6 +2712,7 @@ app.post('/api/config/verify-master-biometric', async (req, res) => {
 
     res.json({
       success: true,
+      adminToken: issueAdminSessionToken(),
       message: `Autorizado exitosamente por huella de ${adminUser.nombre || adminUser.usuario}.`,
       user: { id: adminUser.id, usuario: adminUser.usuario, nombre: adminUser.nombre, rol: adminUser.rol }
     });
@@ -3497,7 +3707,7 @@ app.post('/api/config/verify-master-pass', async (req, res) => {
     const { masterPass } = req.body;
     const isValid = await verifyMasterPass(masterPass);
     if (isValid) {
-      res.json({ success: true, message: 'Clave Master Pass autorizada.' });
+      res.json({ success: true, adminToken: issueAdminSessionToken(), message: 'Clave Master Pass autorizada.' });
     } else {
       res.status(401).json({ success: false, message: 'Clave Master Pass incorrecta.' });
     }

@@ -12,6 +12,7 @@ import {
 import { useDialog } from '../hooks/useDialog';
 import { getLocalDateStr, formatBs } from '../utils';
 import { MasterPassModal } from './MasterPassModal';
+import DiagnosticoSistemaTab from './DiagnosticoSistemaTab';
 import { checkBiometricReaderStatus, captureBiometricFingerprint, matchFingerprintTemplates, getUserFingerprints } from '../biometricHelper';
 
 export const STANDARD_BIOMETRIC_FINGERS = [
@@ -197,10 +198,12 @@ export default function ConfiguracionEmpresa({
 }: ConfiguracionEmpresaProps) {
   const { showAlert, showConfirm } = useDialog();
   // Navigation tabs
-  const [activeTab, setActiveTab] = useState<'empresa' | 'usuarios' | 'perifericos' | 'db' | 'whatsapp' | 'pagomovil'>('empresa');
+  const [activeTab, setActiveTab] = useState<'empresa' | 'usuarios' | 'perifericos' | 'db' | 'whatsapp' | 'pagomovil' | 'diagnostico'>('empresa');
   const [subTabUsers, setSubTabUsers] = useState<'users' | 'roles' | 'sesiones' | 'politicas' | 'masterpass'>('users');
   const [showMasterPassModal, setShowMasterPassModal] = useState(false);
+  const [masterPassTarget, setMasterPassTarget] = useState<'db' | 'diagnostico'>('db');
   const [dbUnlocked, setDbUnlocked] = useState(false);
+  const [diagAuthToken, setDiagAuthToken] = useState('');
   // Master Pass state
   const [mpCurrentPass, setMpCurrentPass] = useState('');
   const [mpNewPass, setMpNewPass] = useState('');
@@ -2387,6 +2390,7 @@ export default function ConfiguracionEmpresa({
               if (dbUnlocked) {
                 setActiveTab('db');
               } else {
+                setMasterPassTarget('db');
                 setShowMasterPassModal(true);
               }
             }}
@@ -2410,6 +2414,26 @@ export default function ConfiguracionEmpresa({
           >
             <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
             Integración Pago Móvil
+          </button>
+        )}
+        {isAdmin && (
+          <button
+            onClick={() => {
+              if (diagAuthToken) {
+                setActiveTab('diagnostico');
+              } else {
+                setMasterPassTarget('diagnostico');
+                setShowMasterPassModal(true);
+              }
+            }}
+            className={`px-4 py-2 rounded-t-lg font-bold text-xs uppercase font-sans border-t border-x transition-all flex items-center gap-1.5 ${
+              activeTab === 'diagnostico'
+                ? 'bg-white border-slate-200 text-indigo-700 font-sans shadow-xs'
+                : 'bg-slate-50 border-transparent text-slate-500 hover:text-slate-700 font-sans'
+            }`}
+          >
+            <Terminal className="w-3.5 h-3.5 text-indigo-600" />
+            Diagnóstico y Sistema
           </button>
         )}
       </div>
@@ -6940,6 +6964,17 @@ export default function ConfiguracionEmpresa({
           </div>
         )}
 
+        {/* TAB 7: DIAGNÓSTICO Y SISTEMA (SOLO ADMINISTRADOR) */}
+        {activeTab === 'diagnostico' && isAdmin && (
+          <DiagnosticoSistemaTab
+            authToken={diagAuthToken}
+            onLock={() => {
+              setDiagAuthToken('');
+              setActiveTab('empresa');
+            }}
+          />
+        )}
+
       </div>
 
       {/* USER MODAL FORM (SPACIOUS 2-COLUMN LAYOUT WITH BATCH ACTIONS) */}
@@ -8256,14 +8291,19 @@ export default function ConfiguracionEmpresa({
         </div>
       )}
 
-      {/* MASTER PASS MODAL FOR DATABASE ACCESS */}
+      {/* MASTER PASS MODAL FOR DATABASE & DIAGNOSTICS ACCESS */}
       <MasterPassModal
         isOpen={showMasterPassModal}
         onClose={() => setShowMasterPassModal(false)}
-        onSuccess={() => {
+        onSuccess={(token) => {
           setShowMasterPassModal(false);
-          setDbUnlocked(true);
-          setActiveTab('db');
+          if (masterPassTarget === 'diagnostico') {
+            setDiagAuthToken(token || 'verified');
+            setActiveTab('diagnostico');
+          } else {
+            setDbUnlocked(true);
+            setActiveTab('db');
+          }
         }}
       />
 

@@ -2,8 +2,11 @@ import pg from 'pg';
 import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
-import { execSync } from 'child_process';
+import { execSync, execFile } from 'child_process';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,7 +42,7 @@ export function startPostgresWindowsService() {
   for (const svc of services) {
     try {
       const qOut = execSync(`sc query "${svc}"`, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 4000 }).toString();
-      if (qOut.includes('SERVICE_NAME')) {
+      if (/SERVICE_NAME|NOMBRE_SERVICIO/i.test(qOut)) {
         detectedService = svc;
         if (qOut.includes('RUNNING')) {
           return { started: true, accessDenied: false, serviceName: svc };
@@ -62,6 +65,60 @@ export function startPostgresWindowsService() {
   }
 
   return { started: false, accessDenied, serviceName: detectedService };
+}
+
+// Non-blocking async version for runtime watchdog / auto-recovery (never freezes Node.js event loop)
+export async function startPostgresWindowsServiceAsync() {
+  if (process.platform !== 'win32') {
+    return { started: false, accessDenied: false, serviceName: null, alreadyRunning: false };
+  }
+  const isSecondary = (process.env.DB_HOST && process.env.DB_HOST !== 'localhost' && process.env.DB_HOST !== '127.0.0.1') || process.env.IS_SECONDARY_TERMINAL === 'true';
+  if (isSecondary) {
+    return { started: false, accessDenied: false, serviceName: null, alreadyRunning: false };
+  }
+
+  const services = [
+    'postgresql-x64-19',
+    'postgresql-x64-18',
+    'postgresql-x64-17',
+    'postgresql-x64-16',
+    'postgresql-x64-15',
+    'postgresql-x64-14',
+    'postgresql-x64-13',
+    'postgresql'
+  ];
+
+  let accessDenied = false;
+  let detectedService = null;
+
+  for (const svc of services) {
+    try {
+      const { stdout } = await execFileAsync('sc.exe', ['query', svc], { windowsHide: true, timeout: 4000 });
+      if (stdout && /SERVICE_NAME|NOMBRE_SERVICIO/i.test(stdout)) {
+        detectedService = svc;
+        if (stdout.includes('RUNNING')) {
+          return { started: true, accessDenied: false, serviceName: svc, alreadyRunning: true };
+        }
+        try {
+          await execFileAsync('net.exe', ['start', svc], { windowsHide: true, timeout: 15000 });
+          console.log(`✅ [Auto-Recuperación Async] Servicio Windows "${svc}" iniciado correctamente.`);
+          return { started: true, accessDenied: false, serviceName: svc, alreadyRunning: false };
+        } catch (startErr) {
+          const outText = `${startErr.stderr || ''} ${startErr.stdout || ''} ${startErr.message || ''}`.toLowerCase();
+          if (outText.includes('5') || outText.includes('acceso denegado') || outText.includes('access is denied')) {
+            accessDenied = true;
+          } else if (outText.includes('ya se ha iniciado') || outText.includes('already been started')) {
+            return { started: true, accessDenied: false, serviceName: svc, alreadyRunning: true };
+          }
+        }
+        break;
+      }
+    } catch (_) {
+      // Service does not exist with this name, try next version
+    }
+  }
+
+  return { started: false, accessDenied, serviceName: detectedService, alreadyRunning: false };
 }
 
 async function sleep(ms) {

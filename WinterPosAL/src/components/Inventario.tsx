@@ -1118,6 +1118,72 @@ export default function Inventario({
     localStorage.setItem('pos_paused_invoices', JSON.stringify(pausedInvoices));
   }, [pausedInvoices]);
 
+  // Auto-borrador protector de Carga por Factura (clave independiente de pos_paused_invoices)
+  const INVOICE_AUTOSAVE_KEY = 'winterpos_autosave_invoice_load';
+  const [recoverableInvoiceDraft, setRecoverableInvoiceDraft] = useState<{
+    savedAt: string;
+    invoiceNumber: string;
+    invoiceProveedorId: number | string;
+    proveedorSearchTerm: string;
+    items: typeof invoiceProducts;
+  } | null>(() => {
+    try {
+      const raw = localStorage.getItem('winterpos_autosave_invoice_load');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && ((Array.isArray(parsed.items) && parsed.items.length > 0) || (parsed.invoiceNumber && String(parsed.invoiceNumber).trim() !== ''))) {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+
+  const clearInvoiceAutosave = () => {
+    try { localStorage.removeItem(INVOICE_AUTOSAVE_KEY); } catch (_) {}
+    setRecoverableInvoiceDraft(null);
+  };
+
+  useEffect(() => {
+    if (!showInvoiceLoadModal) return;
+    if (invoiceProducts.length === 0 && !invoiceNumber.trim()) return;
+    try {
+      localStorage.setItem(INVOICE_AUTOSAVE_KEY, JSON.stringify({
+        savedAt: new Date().toLocaleString('es-VE'),
+        invoiceNumber,
+        invoiceProveedorId,
+        proveedorSearchTerm,
+        items: invoiceProducts
+      }));
+    } catch (_) {}
+  }, [showInvoiceLoadModal, invoiceNumber, invoiceProveedorId, proveedorSearchTerm, invoiceProducts]);
+
+  const handleRecoverInvoiceAutosave = () => {
+    if (!recoverableInvoiceDraft) return;
+    setInvoiceNumber(recoverableInvoiceDraft.invoiceNumber || '');
+    if (recoverableInvoiceDraft.invoiceProveedorId) setInvoiceProveedorId(recoverableInvoiceDraft.invoiceProveedorId);
+    if (recoverableInvoiceDraft.proveedorSearchTerm) setProveedorSearchTerm(recoverableInvoiceDraft.proveedorSearchTerm);
+    setInvoiceProducts(Array.isArray(recoverableInvoiceDraft.items) ? recoverableInvoiceDraft.items : []);
+    setRecoverableInvoiceDraft(null);
+    showToast(`🔄 Auto-borrador recuperado (${(recoverableInvoiceDraft.items || []).length} ítems).`);
+  };
+
+  const handleCloseInvoiceLoadModal = async () => {
+    if (invoiceProducts.length > 0) {
+      const ok = await showConfirm(
+        `Tienes ${invoiceProducts.length} producto(s) cargados en esta factura. ¿Deseas descartar esta carga y borrar el auto-borrador local?\n\n(Si deseas conservarla para después, usa "Pausar Carga".)`,
+        '¿Descartar Carga por Factura?',
+        { confirmLabel: 'Descartar y borrar', cancelLabel: 'Seguir editando', isDanger: true }
+      );
+      if (!ok) return;
+      setInvoiceProducts([]);
+      setInvoiceNumber('');
+      clearInvoiceAutosave();
+    }
+    setShowInvoiceLoadModal(false);
+  };
+
   // Estados para Ajuste Masivo de Stock Físico (Solo Administrador)
   const [showBulkStockAdjustModal, setShowBulkStockAdjustModal] = useState(false);
   const [bulkStockScope, setBulkStockScope] = useState<'todos' | 'categoria'>('todos');
@@ -1572,6 +1638,7 @@ export default function Inventario({
       items: invoiceProducts
     };
 
+    clearInvoiceAutosave();
     setPausedInvoices(prev => [newPaused, ...prev]);
     showToast(`⏸️ Carga de "${numStr}" puesta en espera (${invoiceProducts.length} ítems).`);
     setShowInvoiceLoadModal(false);
@@ -13993,12 +14060,41 @@ export default function Inventario({
                 )}
               </div>
               <button
-                onClick={() => setShowInvoiceLoadModal(false)}
+                type="button"
+                onClick={handleCloseInvoiceLoadModal}
                 className="w-8 h-8 flex items-center justify-center rounded-lg bg-white/10 hover:bg-white/20 text-white/80 hover:text-white transition-all focus:outline-none"
               >
                 ✕
               </button>
             </div>
+
+            {recoverableInvoiceDraft && invoiceProducts.length === 0 && (
+              <div className="bg-amber-50 border-b border-amber-300 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-amber-950 font-sans">
+                  <strong className="font-extrabold">🛡️ Auto-borrador disponible:</strong>{' '}
+                  Se encontró una carga por factura sin procesar con{' '}
+                  <span className="font-mono font-bold">{(recoverableInvoiceDraft.items || []).length} producto(s)</span>
+                  {recoverableInvoiceDraft.invoiceNumber ? <> (Fact. <span className="font-mono font-bold">{recoverableInvoiceDraft.invoiceNumber}</span>)</> : null}
+                  {recoverableInvoiceDraft.savedAt ? <span className="text-amber-700 ml-1">· {recoverableInvoiceDraft.savedAt}</span> : null}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRecoverInvoiceAutosave}
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg shadow-xs cursor-pointer transition-all"
+                  >
+                    🔄 Recuperar Borrador
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearInvoiceAutosave}
+                    className="px-3 py-1.5 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg cursor-pointer transition-all"
+                  >
+                    🗑️ Descartar
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Factura & Proveedor Input Row */}
             <div className="bg-slate-100/80 border-b border-slate-200 px-6 py-3 flex items-center justify-between gap-4 flex-wrap">
@@ -14452,10 +14548,10 @@ export default function Inventario({
               <div className="flex gap-2.5 items-center">
                 <button
                   type="button"
-                  onClick={() => setShowInvoiceLoadModal(false)}
+                  onClick={handleCloseInvoiceLoadModal}
                   className="bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-700 px-4 py-2.5 rounded-xl text-xs font-sans font-extrabold transition-all active:scale-95"
                 >
-                  Cancelar
+                  Cancelar / Descartar
                 </button>
 
                 {/* BOTÓN PAUSAR CARGA */}
@@ -14537,6 +14633,7 @@ export default function Inventario({
                           }
                         });
 
+                        clearInvoiceAutosave();
                         loadComprasHistory();
                         await refreshKardexMovements();
                         showToast(`Se han cargado con éxito ${invoiceProducts.length} productos bajo la Factura: ${invoiceNumber}`);
@@ -14545,11 +14642,11 @@ export default function Inventario({
                         setInvoiceNumber('');
                       } else {
                         const errData = await res.json().catch(() => ({}));
-                        showAlert('Error de Carga', errData.error || 'Ocurrió un error al procesar la carga por factura.');
+                        showAlert(`${errData.error || 'Ocurrió un error al procesar la carga por factura.'}\n\n🛡️ Tus ${invoiceProducts.length} producto(s) siguen resguardados en auto-borrador local. Puedes reintentar en unos segundos sin perderlos.`, 'Error de Carga', 'error');
                       }
                     } catch (e: any) {
                       console.error('Error procesando carga por factura:', e);
-                      showAlert('Error de Carga', e?.message || 'Ocurrió un error al procesar la carga por factura.');
+                      showAlert(`${e?.message || 'No se pudo conectar con la base de datos.'}\n\n🛡️ Tus ${invoiceProducts.length} producto(s) siguen resguardados en auto-borrador local. Puedes reintentar en unos segundos sin perderlos.`, 'Error de Carga', 'error');
                     } finally {
                       setIsProcessingInvoiceLoad(false);
                     }

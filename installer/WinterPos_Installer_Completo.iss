@@ -46,6 +46,10 @@ Name: "installpg"; Description: "🐘 Instalar Motor de Base de Datos PostgreSQL
 Name: "installnode"; Description: "💚 Instalar Entorno de Ejecución Node.js v20 (Recomendado si la PC no posee Node.js previamente)"; GroupDescription: "Componentes del Servidor:"
 Name: "firewallrules"; Description: "🛡️ Configurar reglas en Firewall de Windows (Puertos 5000 Web y 5432 Base de Datos para acceso en Red LAN)"; GroupDescription: "Configuración de Red y Seguridad:"; Flags: checkedonce
 Name: "debugmode"; Description: "⚙️ Activar Modo Depuración / Debugger (Muestra la consola CMD con logs en vivo)"; GroupDescription: "Opciones de Auditoría:"; Flags: unchecked
+Name: "power247"; Description: "🔋 Optimizar energía de Windows para Servidor POS 24/7 (Desactivar suspensión y apagado de disco)"; GroupDescription: "Adecuación Técnica para Producción:"; Flags: checkedonce
+Name: "defenderexclusions"; Description: "🛡️ Excluir carpetas de PostgreSQL y WinterPos en Windows Defender (Evita bloqueos en la BD)"; GroupDescription: "Adecuación Técnica para Producción:"; Flags: checkedonce
+Name: "winservice"; Description: "⚙️ Registrar Servicio Windows WinterPos (SYSTEM) con auto-recuperación (Permite auto-iniciar PostgreSQL sin UAC)"; GroupDescription: "Adecuación Técnica para Producción:"; Flags: checkedonce
+Name: "runasadmin"; Description: "👑 Configurar icono de escritorio para ejecutar siempre como Administrador"; GroupDescription: "Adecuación Técnica para Producción:"; Flags: unchecked
 
 [Files]
 ; Explicitly bundle PostgreSQL & Node.js installers for full offline installation
@@ -84,7 +88,7 @@ Name: "{group}\WinterPosAL"; Filename: "wscript.exe"; Parameters: """{app}\{#MyA
 Name: "{autodesktop}\WinterPosAL"; Filename: "wscript.exe"; Parameters: """{app}\{#MyAppExeName}"""; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\app_icon.ico"; IconIndex: 0
 
 ; Inicio automatico con Windows (Startup)
-Name: "{autostartup}\WinterPos Server"; Filename: "wscript.exe"; Parameters: """{app}\Iniciar_Servicio_Fondo.vbs"""; WorkingDir: "{app}"; Tasks: autostartbackend; IconFilename: "{app}\app_icon.ico"; IconIndex: 0
+Name: "{autostartup}\WinterPos Server"; Filename: "wscript.exe"; Parameters: """{app}\Iniciar_Servicio_Fondo.vbs"""; WorkingDir: "{app}"; Tasks: autostartbackend; IconFilename: "{app}\app_icon.ico"; IconIndex: 0; Check: ShouldCreateStartupShortcut
 
 ; Utilidades de mantenimiento en Menu Inicio
 Name: "{group}\Utilidades\Reiniciar Servidor WinterPOS"; Filename: "{app}\Reiniciar_Servidor_WinterPos.bat"; IconFilename: "{app}\app_icon.ico"; IconIndex: 0
@@ -119,7 +123,8 @@ Filename: "msiexec.exe"; Parameters: "/i ""{app}\installer\node-installer.msi"" 
 Filename: "{app}\installer\postgresql-installer.exe"; Parameters: "--mode unattended --superpassword postgres --serverport 5432"; Flags: runhidden; StatusMsg: "Instalando motor PostgreSQL 15 en segundo plano (Modo Offline)..."; Check: ShouldInstallPg
 
 ; Register Windows Service automatically (Runs silently in background)
-Filename: "cmd.exe"; Parameters: "/c node ""{app}\backend\service\install_service.js"""; Flags: runhidden; StatusMsg: "Registrando servicio de segundo plano WinterPos..."; Check: IsServerModeSelected
+Filename: "cmd.exe"; Parameters: "/c node ""{app}\backend\service\install_service.js"""; Flags: runhidden; StatusMsg: "Registrando servicio Windows WinterPos (SYSTEM)..."; Check: ShouldInstallWinService
+Filename: "sc.exe"; Parameters: "failure WinterPosBackendService reset= 60 actions= restart/5000/restart/5000/restart/10000"; Flags: runhidden; Check: ShouldInstallWinService
 
 ; Limpiar reglas duplicadas antiguas y configurar regla única para Servidor Web (Puerto 5000)
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""WinterPos Server (Puerto 5000)"""; Flags: runhidden; Check: IsFirewallTaskSelected
@@ -159,6 +164,16 @@ end;
 function IsServerModeSelected: Boolean;
 begin
   Result := (ServerRadio <> nil) and ServerRadio.Checked;
+end;
+
+function ShouldInstallWinService: Boolean;
+begin
+  Result := IsServerModeSelected and WizardIsTaskSelected('winservice');
+end;
+
+function ShouldCreateStartupShortcut: Boolean;
+begin
+  Result := not ShouldInstallWinService;
 end;
 
 function ShouldConfigurePgFirewall: Boolean;
@@ -439,6 +454,26 @@ begin
       Exec('sc.exe', 'failure postgresql-x64-17 reset= 60 actions= restart/5000/restart/5000/restart/10000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       Exec('sc.exe', 'failure postgresql-x64-16 reset= 60 actions= restart/5000/restart/5000/restart/10000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       Exec('sc.exe', 'failure postgresql-x64-15 reset= 60 actions= restart/5000/restart/5000/restart/10000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+      // Optimizar energía de Windows para Servidor POS 24/7 (sin suspensión ni apagado de disco)
+      if WizardIsTaskSelected('power247') then
+      begin
+        Exec('powercfg.exe', '/change standby-timeout-ac 0', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        Exec('powercfg.exe', '/change hibernate-timeout-ac 0', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        Exec('powercfg.exe', '/change disk-timeout-ac 0', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      end;
+
+      // Excluir carpetas de WinterPos y PostgreSQL data en Windows Defender (100% silencioso)
+      if WizardIsTaskSelected('defenderexclusions') then
+      begin
+        Exec('powershell.exe', '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { Add-MpPreference -ExclusionPath ''' + ExpandConstant('{app}') + ''' -ErrorAction SilentlyContinue; Get-ChildItem ''C:\Program Files\PostgreSQL\*\data'' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Add-MpPreference -ExclusionPath $_.FullName -ErrorAction SilentlyContinue } } catch {}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      end;
+    end;
+
+    // Configurar flag oficial RunAsAdmin en acceso directo de escritorio si el técnico lo marcó
+    if WizardIsTaskSelected('runasadmin') then
+    begin
+      Exec('powershell.exe', '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $p = ''' + ExpandConstant('{autodesktop}\WinterPosAL.lnk') + '''; if (Test-Path -LiteralPath $p) { $b=[System.IO.File]::ReadAllBytes($p); if($b.Length -gt 21){ $b[21]=$b[21] -bor 0x20; [System.IO.File]::WriteAllBytes($p,$b) } } } catch {}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
   end;
 end;

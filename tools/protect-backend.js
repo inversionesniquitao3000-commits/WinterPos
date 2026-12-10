@@ -40,7 +40,8 @@ const explicitFiles = [
   'check_user_perm.js',
   'mockData.js',
   'db.js',
-  'migrate-decimals.js'
+  'migrate-decimals.js',
+  'system-diagnostics-service.js'
 ];
 
 // Dynamically include any other production .js files in backend (ignoring test-*)

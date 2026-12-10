@@ -4,6 +4,7 @@ import { History, Printer, ShieldAlert, ShoppingCart, Eye, Edit, Trash2, Search,
 import { formatNumberToWordsUSD, getLocalDateStr, formatBs, printCierreTicketReport, generateMetodosPagoDesglose } from '../utils';
 import { useDialog } from '../hooks/useDialog';
 import CentroReportesModal from './CentroReportesModal';
+import ConsolidadoCuadresCierre from './ConsolidadoCuadresCierre';
 
 interface VentasHistoricoProps {
   sales: Sale[];
@@ -28,7 +29,7 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
     }
   }, []);
 
-  const [activeSubTab, setActiveSubTab] = useState<'ventas' | 'cierres'>('ventas');
+  const [activeSubTab, setActiveSubTab] = useState<'ventas' | 'cierres' | 'cuadres'>('ventas');
   const [filterDocType, setFilterDocType] = useState<'ALL' | 'FISCAL' | 'NOTA_ENTREGA'>('ALL');
   const [selectedCierre, setSelectedCierre] = useState<CierreCaja | null>(null);
   const [selectedCierreRow, setSelectedCierreRow] = useState<CierreCaja | null>(null);
@@ -2072,9 +2073,21 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
         >
           Cierres de Caja
         </button>
+        <button
+          onClick={() => setActiveSubTab('cuadres')}
+          className={`px-4 py-2 rounded-t-lg font-bold text-xs uppercase font-sans border-t border-x transition-all flex items-center gap-1.5 ${
+            activeSubTab === 'cuadres'
+              ? 'bg-white border-slate-200 text-indigo-700 shadow-2xs font-extrabold'
+              : 'bg-slate-50 border-transparent text-slate-500 hover:text-slate-700 font-sans'
+          }`}
+        >
+          <BarChart3 className="w-3.5 h-3.5 text-indigo-600" />
+          Consolidado de Cuadres
+        </button>
       </div>
 
-      {/* SHARED DATE RANGE FILTER & PDF EXPORT BAR */}
+      {/* SHARED DATE RANGE FILTER & PDF EXPORT BAR (Oculto en Consolidado de Cuadres porque usa su propia barra dinámica) */}
+      {activeSubTab !== 'cuadres' && (
       <div className="bg-slate-50 border border-slate-200 rounded-lg py-1.5 px-4 flex flex-wrap items-center justify-between gap-2 shadow-sm font-sans">
         <div className="flex flex-wrap items-center gap-3 text-xs">
           <div className="flex items-center gap-1.5">
@@ -2168,6 +2181,18 @@ export default function VentasHistorico({ sales, cierres, onReprintTicket, curre
           </div>
         )}
       </div>
+      )}
+
+      {activeSubTab === 'cuadres' && (
+        <ConsolidadoCuadresCierre
+          cierres={cierres}
+          sales={sales}
+          tasaDia={tasaDia}
+          companyName={companyConfig?.nombre_comercio || 'WinterPos AL'}
+          companyRif={companyConfig?.rif || ''}
+          onInspectCierre={(c) => setSelectedCierre(c)}
+        />
+      )}
 
       {activeSubTab === 'ventas' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">

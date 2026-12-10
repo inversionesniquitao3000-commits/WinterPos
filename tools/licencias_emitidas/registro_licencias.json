@@ -1,5 +1,27 @@
 [
   {
+    "cliente": "Inversiones Niquitao Arturo Blanco",
+    "rif": "J-",
+    "hwid": "*",
+    "terminales": "ILIMITADO",
+    "fechaEmision": "2026-12-08",
+    "fechaExpiracion": "VITALICIA",
+    "tipo": "VITALICIA",
+    "archivo": "Licencia_Inversiones_Niquitao_Arturo_Blanco_J-__.lic",
+    "fechaRegistro": "2026-12-08T00:45:07.663Z"
+  },
+  {
+    "cliente": "Inversiones Niquitao Arturo Blanco",
+    "rif": "J-",
+    "hwid": "WPOS-37D3-1FA3-5F72",
+    "terminales": "ILIMITADO",
+    "fechaEmision": "2026-12-08",
+    "fechaExpiracion": "VITALICIA",
+    "tipo": "VITALICIA",
+    "archivo": "Licencia_Inversiones_Niquitao_Arturo_Blanco_J-_WPOS-37D3-1FA3-5F72.lic",
+    "fechaRegistro": "2026-12-08T00:41:27.671Z"
+  },
+  {
     "cliente": "Inversiones Niquitao JB AL 3000",
     "rif": "J-411332631",
     "hwid": "WPOS-8F18-BE43-09BF",

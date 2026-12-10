@@ -55,7 +55,7 @@ node tools/generate-license.js --hwid="CODIGO_HWID" --client="NOMBRE_EMPRESA" --
 
 * **Ejemplo 3: Licencia Vitalicia (Sin fecha de vencimiento) y Cajas Ilimitadas:**
   ```bash
-  node tools/generate-license.js --hwid="WPOS-64AF-CAB0-DB34" --client="Inversiones Niquitao JB AL 3000" --rif="J-411332631" --terminals=ILIMITADO --days=0
+  node tools/generate-license.js --hwid="WPOS-37D3-1FA3-5F72" --client="Inversiones Niquitao Arturo Blanco" --rif="J-" --terminals=ILIMITADO --days=0
   ```
 
 #### 3. Entregar al cliente:

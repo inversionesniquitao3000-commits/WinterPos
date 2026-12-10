@@ -257,6 +257,7 @@ CREATE TABLE IF NOT EXISTS Abonos (
     banco_emisor VARCHAR(100),
     numero_referencia VARCHAR(50),
     observacion TEXT,
+    client_uuid VARCHAR(64) UNIQUE,
     fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 

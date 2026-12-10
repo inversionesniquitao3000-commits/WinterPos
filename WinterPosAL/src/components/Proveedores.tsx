@@ -155,6 +155,22 @@ export default function Proveedores({
     }
   });
 
+  // Auto-borrador protector de Compra en curso (clave independiente de winterpos_paused_compras)
+  const COMPRA_AUTOSAVE_KEY = 'winterpos_autosave_compra_actual';
+  const [recoverableCompraDraft, setRecoverableCompraDraft] = useState<any>(() => {
+    try {
+      const raw = localStorage.getItem('winterpos_autosave_compra_actual');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && ((Array.isArray(parsed.compraItems) && parsed.compraItems.length > 0) || (parsed.compraNumeroFactura && String(parsed.compraNumeroFactura).trim() !== ''))) {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+
   const [pausedCotizaciones, setPausedCotizaciones] = useState<PausedCotizacionDraft[]>(() => {
     try {
       return JSON.parse(localStorage.getItem('winterpos_paused_cotizaciones') || '[]');
@@ -929,6 +945,7 @@ export default function Proveedores({
 
       const res = await onAddCompra(compraPayload);
       if (res) {
+        clearCompraAutosave();
         showAlert(`Se registró exitosamente la compra #${compraNumeroFactura}. El stock y kardex fueron actualizados automáticamente.`, 'Compra Registrada', 'success');
         setShowNewCompraModal(false);
         setCompraItems([]);
@@ -943,10 +960,97 @@ export default function Proveedores({
         if (onRefreshData) onRefreshData();
       }
     } catch (err: any) {
-      showAlert(err.message || 'No se pudo registrar la recepción de compra.', 'Error al Guardar', 'error');
+      const baseMsg = err?.message || 'No se pudo registrar la recepción de compra.';
+      showAlert(`${baseMsg}\n\n🛡️ Tu recepción (${compraItems.length} ítem(s)) sigue resguardada en auto-borrador local. Puedes reintentar en unos segundos sin perder nada.`, 'Error al Guardar', 'error');
     } finally {
       setIsActionLoading(false);
     }
+  };
+
+  // --- AUTO-BORRADOR PROTECTOR PARA COMPRAS (sin interferir con pausedCompras) ---
+  const clearCompraAutosave = () => {
+    try { localStorage.removeItem(COMPRA_AUTOSAVE_KEY); } catch (_) {}
+    setRecoverableCompraDraft(null);
+  };
+
+  useEffect(() => {
+    if (!showNewCompraModal) return;
+    if (compraItems.length === 0 && !compraNumeroFactura.trim()) return;
+    try {
+      const snapshot = {
+        savedAt: new Date().toLocaleString('es-VE'),
+        compraProveedorId,
+        compraNumeroFactura,
+        compraNumeroControl,
+        compraFechaEmision,
+        compraFechaVencimiento,
+        compraCondicion,
+        compraMetodoContado,
+        compraAfectaCaja,
+        compraObservaciones,
+        compraItems,
+        compraTasaMode,
+        compraCustomTasa,
+        compraExentoUSD,
+        compraBaseImponibleUSD,
+        compraAplicaIva,
+        compraRetencionIvaPct,
+        compraRetencionIslrPct,
+        compraConceptoIslr
+      };
+      localStorage.setItem(COMPRA_AUTOSAVE_KEY, JSON.stringify(snapshot));
+    } catch (_) {}
+  }, [
+    showNewCompraModal, compraProveedorId, compraNumeroFactura, compraNumeroControl,
+    compraFechaEmision, compraFechaVencimiento, compraCondicion, compraMetodoContado,
+    compraAfectaCaja, compraObservaciones, compraItems, compraTasaMode, compraCustomTasa,
+    compraExentoUSD, compraBaseImponibleUSD, compraAplicaIva, compraRetencionIvaPct,
+    compraRetencionIslrPct, compraConceptoIslr
+  ]);
+
+  const handleRecoverCompraAutosave = () => {
+    if (!recoverableCompraDraft) return;
+    const d = recoverableCompraDraft;
+    setCompraProveedorId(d.compraProveedorId || '');
+    setCompraNumeroFactura(d.compraNumeroFactura || '');
+    setCompraNumeroControl(d.compraNumeroControl || '');
+    if (d.compraFechaEmision) setCompraFechaEmision(d.compraFechaEmision);
+    setCompraFechaVencimiento(d.compraFechaVencimiento || '');
+    if (d.compraCondicion) setCompraCondicion(d.compraCondicion);
+    if (d.compraMetodoContado) setCompraMetodoContado(d.compraMetodoContado);
+    if (typeof d.compraAfectaCaja === 'boolean') setCompraAfectaCaja(d.compraAfectaCaja);
+    setCompraObservaciones(d.compraObservaciones || '');
+    setCompraItems(Array.isArray(d.compraItems) ? d.compraItems : []);
+    if (d.compraTasaMode) setCompraTasaMode(d.compraTasaMode);
+    if (d.compraCustomTasa !== undefined) setCompraCustomTasa(d.compraCustomTasa);
+    if (d.compraExentoUSD !== undefined) setCompraExentoUSD(d.compraExentoUSD);
+    if (d.compraBaseImponibleUSD !== undefined) setCompraBaseImponibleUSD(d.compraBaseImponibleUSD);
+    if (typeof d.compraAplicaIva === 'boolean') setCompraAplicaIva(d.compraAplicaIva);
+    if (typeof d.compraRetencionIvaPct === 'number') setCompraRetencionIvaPct(d.compraRetencionIvaPct);
+    if (typeof d.compraRetencionIslrPct === 'number') setCompraRetencionIslrPct(d.compraRetencionIslrPct);
+    setRecoverableCompraDraft(null);
+  };
+
+  const handleCancelNewCompraModal = async () => {
+    if (compraItems.length > 0) {
+      const ok = await showConfirm(
+        `Tienes ${compraItems.length} producto(s) cargados en esta recepción. ¿Deseas descartar esta carga y eliminar el borrador local?\n\n(Si prefieres conservarla para más tarde, usa "Pausar Recepción".)`,
+        '¿Descartar Recepción de Compra?',
+        { confirmLabel: 'Descartar y borrar', cancelLabel: 'Seguir editando', isDanger: true }
+      );
+      if (!ok) return;
+      setCompraItems([]);
+      setCompraNumeroFactura('');
+      setCompraNumeroControl('');
+      setCompraExentoUSD('');
+      setCompraBaseImponibleUSD('');
+      setCompraRetencionIvaPct(0);
+      setCompraRetencionIslrPct(0);
+      setCompraObservaciones('');
+      handleClearSelectedProduct();
+      clearCompraAutosave();
+    }
+    setShowNewCompraModal(false);
   };
 
   // --- PAUSE / HOLD MANAGEMENT FOR COMPRAS ---
@@ -982,6 +1086,7 @@ export default function Proveedores({
     } catch (_) {}
 
     // Reset current form
+    clearCompraAutosave();
     setCompraProveedorId('');
     setCompraNumeroFactura('');
     setCompraItems([]);
@@ -2184,12 +2289,39 @@ export default function Proveedores({
                 <ShoppingCart className="w-5 h-5 text-emerald-600" />
                 Recepción de Mercancía / Factura de Proveedor
               </h3>
-              <button onClick={() => setShowNewCompraModal(false)} className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-200 transition-colors">
+              <button type="button" onClick={handleCancelNewCompraModal} className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-200 transition-colors">
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <form onSubmit={handleSaveCompra} className="flex-1 overflow-y-auto p-5 space-y-5">
+              {recoverableCompraDraft && compraItems.length === 0 && (
+                <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+                  <div className="text-xs text-amber-950 font-sans">
+                    <strong className="font-extrabold">🛡️ Auto-borrador disponible:</strong>{' '}
+                    Se encontró una recepción sin guardar con{' '}
+                    <span className="font-mono font-bold">{(recoverableCompraDraft.compraItems || []).length} ítem(s)</span>
+                    {recoverableCompraDraft.compraNumeroFactura ? <> (Fact. <span className="font-mono font-bold">{recoverableCompraDraft.compraNumeroFactura}</span>)</> : null}
+                    {recoverableCompraDraft.savedAt ? <span className="text-amber-700 ml-1">· {recoverableCompraDraft.savedAt}</span> : null}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleRecoverCompraAutosave}
+                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg shadow-xs cursor-pointer transition-all"
+                    >
+                      🔄 Recuperar Borrador
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearCompraAutosave}
+                      className="px-3 py-1.5 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg cursor-pointer transition-all"
+                    >
+                      🗑️ Descartar
+                    </button>
+                  </div>
+                </div>
+              )}
               
               {/* Top Purchase Meta */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-slate-50 p-4 rounded-xl border border-slate-200">
@@ -2756,10 +2888,10 @@ export default function Proveedores({
               <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={() => setShowNewCompraModal(false)}
+                  onClick={handleCancelNewCompraModal}
                   className="w-full sm:w-1/3 bg-slate-100 hover:bg-slate-200 text-slate-700 py-3 rounded-lg text-xs font-bold transition-all cursor-pointer"
                 >
-                  Cancelar (ESC)
+                  Cancelar / Descartar
                 </button>
 
                 <button
