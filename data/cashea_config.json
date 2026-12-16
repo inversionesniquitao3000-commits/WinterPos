@@ -1,0 +1,27 @@
+{
+  "enabled": true,
+  "integrationMode": "assisted",
+  "environment": "production",
+  "apiBaseUrl": "https://external.cashea.app",
+  "sandboxApiBaseUrl": "https://external.cashea.app",
+  "merchantPortalUrl": "https://merchants.cashea.app",
+  "merchantName": "",
+  "storeId": "",
+  "storeName": "",
+  "externalClientId": "",
+  "publicApiKey": "",
+  "privateApiKey": "",
+  "defaultLevel": "nivel3",
+  "defaultRateCurrency": "USD",
+  "defaultInitialMethod": "TarjetaBs",
+  "enabledLevels": [
+    "nivel3",
+    "nivel2",
+    "nivel1",
+    "promo_20",
+    "sin_inicial",
+    "personalizado"
+  ],
+  "autoCopyAmount": true,
+  "autoLookupOrderOnCode": true
+}

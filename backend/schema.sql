@@ -24,7 +24,9 @@ CREATE TABLE IF NOT EXISTS Configuracion_Empresa (
     mostrar_fotos_en_buscador_pos BOOLEAN DEFAULT TRUE,
     tamano_foto_buscador_pos VARCHAR(20) DEFAULT 'mediana',
     limite_productos_buscador_pos INT DEFAULT 5,
-    biometrico_config TEXT
+    biometrico_config TEXT,
+    pago_movil_config TEXT,
+    cashea_config TEXT
 );
 
 -- ==========================================
@@ -155,16 +157,16 @@ CREATE TABLE IF NOT EXISTS Cajas_Apertura_Cierre (
     id BIGSERIAL PRIMARY KEY,
     usuario_id BIGINT NOT NULL REFERENCES Usuarios(id),
     estacion_nombre VARCHAR(50) NOT NULL,
-    monto_apertura_usd NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
-    monto_apertura_ves NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    monto_apertura_usd NUMERIC(18, 2) NOT NULL DEFAULT 0.00,
+    monto_apertura_ves NUMERIC(18, 2) NOT NULL DEFAULT 0.00,
     fecha_apertura TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     fecha_cierre TIMESTAMP,
-    monto_cierre_estimado_usd NUMERIC(12, 2) DEFAULT 0.00,
-    monto_cierre_esperado_usd NUMERIC(12, 2) DEFAULT 0.00,
-    monto_cierre_esperado_ves NUMERIC(12, 2) DEFAULT 0.00,
-    monto_cierre_real_usd NUMERIC(12, 2) DEFAULT 0.00,
-    monto_cierre_real_ves NUMERIC(12, 2) DEFAULT 0.00,
-    diferencia_usd NUMERIC(12, 2) DEFAULT 0.00,
+    monto_cierre_estimado_usd NUMERIC(18, 2) DEFAULT 0.00,
+    monto_cierre_esperado_usd NUMERIC(18, 2) DEFAULT 0.00,
+    monto_cierre_esperado_ves NUMERIC(18, 2) DEFAULT 0.00,
+    monto_cierre_real_usd NUMERIC(18, 2) DEFAULT 0.00,
+    monto_cierre_real_ves NUMERIC(18, 2) DEFAULT 0.00,
+    diferencia_usd NUMERIC(18, 2) DEFAULT 0.00,
     estatus estado_caja DEFAULT 'Abierta',
     detalles_json JSONB
 );
@@ -175,8 +177,8 @@ CREATE TABLE IF NOT EXISTS Movimientos_Caja (
     usuario_id BIGINT NOT NULL REFERENCES Usuarios(id),
     tipo VARCHAR(10) NOT NULL CHECK (tipo IN ('Entrada', 'Salida')),
     descripcion TEXT NOT NULL,
-    monto_usd NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
-    monto_ves NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    monto_usd NUMERIC(18, 2) NOT NULL DEFAULT 0.00,
+    monto_ves NUMERIC(18, 2) NOT NULL DEFAULT 0.00,
     fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -193,13 +195,13 @@ CREATE TABLE IF NOT EXISTS Ventas (
     vendedor_id BIGINT REFERENCES Usuarios(id) ON DELETE SET NULL,
     tipo_documento VARCHAR(20) NOT NULL,
     factura_nro VARCHAR(50) NOT NULL,
-    subtotal_usd NUMERIC(12, 2) NOT NULL,
-    descuento_usd NUMERIC(12, 2) DEFAULT 0.00,
-    total_usd NUMERIC(12, 2) NOT NULL,
-    total_ves NUMERIC(12, 2) NOT NULL,
-    tasa_cambio NUMERIC(12, 4) DEFAULT 1.00,
-    vuelto_usd NUMERIC(12, 2) DEFAULT 0.00,
-    vuelto_ves NUMERIC(12, 2) DEFAULT 0.00,
+    subtotal_usd NUMERIC(18, 2) NOT NULL,
+    descuento_usd NUMERIC(18, 2) DEFAULT 0.00,
+    total_usd NUMERIC(18, 2) NOT NULL,
+    total_ves NUMERIC(18, 2) NOT NULL,
+    tasa_cambio NUMERIC(14, 4) DEFAULT 1.00,
+    vuelto_usd NUMERIC(18, 2) DEFAULT 0.00,
+    vuelto_ves NUMERIC(18, 2) DEFAULT 0.00,
     con_ticket BOOLEAN DEFAULT TRUE,
     fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     estacion_nombre VARCHAR(50) DEFAULT 'LOCAL',
@@ -208,10 +210,10 @@ CREATE TABLE IF NOT EXISTS Ventas (
     serial_impresora_fiscal VARCHAR(50),
     nro_z VARCHAR(20),
     estatus_fiscal VARCHAR(20) DEFAULT 'NO_APLICA',
-    base_imponible_usd NUMERIC(12, 2) DEFAULT 0.00,
-    iva_usd NUMERIC(12, 2) DEFAULT 0.00,
-    exento_usd NUMERIC(12, 2) DEFAULT 0.00,
-    igtf_usd NUMERIC(12, 2) DEFAULT 0.00,
+    base_imponible_usd NUMERIC(18, 2) DEFAULT 0.00,
+    iva_usd NUMERIC(18, 2) DEFAULT 0.00,
+    exento_usd NUMERIC(18, 2) DEFAULT 0.00,
+    igtf_usd NUMERIC(18, 2) DEFAULT 0.00,
     estatus VARCHAR(10) DEFAULT 'Procesada' CHECK (estatus IN ('Procesada', 'Anulada'))
 );
 
@@ -222,10 +224,10 @@ CREATE TABLE IF NOT EXISTS Ventas_Detalle (
     id BIGSERIAL PRIMARY KEY,
     venta_id BIGINT NOT NULL REFERENCES Ventas(id) ON DELETE CASCADE,
     producto_id BIGINT NOT NULL REFERENCES Productos(id),
-    cantidad NUMERIC(12, 3) NOT NULL CHECK (cantidad > 0),
-    precio_unitario_usd NUMERIC(12, 2) NOT NULL,
+    cantidad NUMERIC(14, 3) NOT NULL CHECK (cantidad > 0),
+    precio_unitario_usd NUMERIC(18, 2) NOT NULL,
     tipo_precio VARCHAR(10),
-    total_fila_usd NUMERIC(12, 2) NOT NULL
+    total_fila_usd NUMERIC(18, 2) NOT NULL
 );
 
 -- ==========================================
@@ -235,10 +237,10 @@ CREATE TABLE IF NOT EXISTS Pagos_Venta (
     id BIGSERIAL PRIMARY KEY,
     venta_id BIGINT NOT NULL REFERENCES Ventas(id) ON DELETE CASCADE,
     metodo_pago VARCHAR(50) NOT NULL,
-    monto_entregado_usd NUMERIC(12, 2) DEFAULT 0.00,
-    monto_entregado_ves NUMERIC(12, 2) DEFAULT 0.00,
-    monto_vuelto_usd NUMERIC(12, 2) DEFAULT 0.00,
-    monto_vuelto_ves NUMERIC(12, 2) DEFAULT 0.00,
+    monto_entregado_usd NUMERIC(18, 2) DEFAULT 0.00,
+    monto_entregado_ves NUMERIC(18, 2) DEFAULT 0.00,
+    monto_vuelto_usd NUMERIC(18, 2) DEFAULT 0.00,
+    monto_vuelto_ves NUMERIC(18, 2) DEFAULT 0.00,
     banco_emisor VARCHAR(100),
     numero_referencia VARCHAR(50), 
     telefono_pago_movil VARCHAR(20)
@@ -251,8 +253,8 @@ CREATE TABLE IF NOT EXISTS Abonos (
     id BIGSERIAL PRIMARY KEY,
     cliente_id BIGINT REFERENCES Clientes(id) ON DELETE CASCADE,
     usuario_id BIGINT REFERENCES Usuarios(id) ON DELETE SET NULL,
-    monto_usd NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
-    monto_ves NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    monto_usd NUMERIC(18, 2) NOT NULL DEFAULT 0.00,
+    monto_ves NUMERIC(18, 2) NOT NULL DEFAULT 0.00,
     metodo_pago VARCHAR(50),
     banco_emisor VARCHAR(100),
     numero_referencia VARCHAR(50),

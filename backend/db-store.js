@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
 import { initDatabase, startPostgresWindowsServiceAsync } from './init-db.js';
+import { DEFAULT_CASHEA_CONFIG } from './cashea-service.js';
 import {
   mockUsers, mockProducts, mockClients, mockTasaHistory, mockConfig
 } from './mockData.js';
@@ -575,6 +576,29 @@ async function runSchemaMigrationsOnClient(client) {
     ALTER TABLE IF EXISTS Configuracion_Empresa ADD COLUMN IF NOT EXISTS tamano_foto_buscador_pos VARCHAR(20) DEFAULT 'mediana';
     ALTER TABLE IF EXISTS Configuracion_Empresa ADD COLUMN IF NOT EXISTS limite_productos_buscador_pos INT DEFAULT 5;
     ALTER TABLE IF EXISTS Configuracion_Empresa ADD COLUMN IF NOT EXISTS biometrico_config TEXT;
+    ALTER TABLE IF EXISTS Configuracion_Empresa ADD COLUMN IF NOT EXISTS cashea_config TEXT;
+    -- Ampliar precisión monetaria a NUMERIC(18, 2) para evitar desbordamiento de campo numeric en Bs o totales altos
+    DO $$
+    DECLARE
+      col_rec RECORD;
+    BEGIN
+      FOR col_rec IN
+        SELECT table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND data_type = 'numeric'
+          AND numeric_precision IS NOT NULL
+          AND numeric_precision < 18
+          AND numeric_scale = 2
+          AND table_name IN ('ventas', 'ventas_detalle', 'pagos_venta', 'cajas_apertura_cierre', 'movimientos_caja', 'abonos')
+      LOOP
+        BEGIN
+          EXECUTE format('ALTER TABLE %I ALTER COLUMN %I TYPE NUMERIC(18, 2)', col_rec.table_name, col_rec.column_name);
+        EXCEPTION WHEN OTHERS THEN
+          NULL;
+        END;
+      END LOOP;
+    END $$;
     ALTER TABLE IF EXISTS Tasas_Cambio ADD COLUMN IF NOT EXISTS fecha_actualizacion VARCHAR(50);
     ALTER TABLE IF EXISTS Tasas_Cambio ADD COLUMN IF NOT EXISTS tasa_vuelto NUMERIC(12, 4) DEFAULT 0;
     ALTER TABLE IF EXISTS Tasas_Cambio ADD COLUMN IF NOT EXISTS tasa_oficial NUMERIC(12, 4) DEFAULT 0;
@@ -1526,6 +1550,65 @@ export async function savePagoMovilConfigDb(config) {
     }
   }
   writeJsonFile('pago_movil_config.json', merged);
+  return merged;
+}
+
+export async function getCasheaConfigDb() {
+  if (usePostgres) {
+    try {
+      const res = await pool.query('SELECT cashea_config FROM Configuracion_Empresa ORDER BY id DESC LIMIT 1');
+      if (res.rowCount > 0 && res.rows[0].cashea_config) {
+        try {
+          const parsed = typeof res.rows[0].cashea_config === 'string'
+            ? JSON.parse(res.rows[0].cashea_config)
+            : res.rows[0].cashea_config;
+          return { ...DEFAULT_CASHEA_CONFIG, ...parsed };
+        } catch (_) { }
+      }
+    } catch (err) {
+      console.error('Error en getCasheaConfigDb (Postgres):', err.message);
+    }
+  }
+  return readJsonFile('cashea_config.json', DEFAULT_CASHEA_CONFIG);
+}
+
+export async function saveCasheaConfigDb(config = {}) {
+  const current = await getCasheaConfigDb();
+  const incoming = { ...(config || {}) };
+  const clearPrivate = incoming.clearPrivateApiKey === true;
+  delete incoming.clearPrivateApiKey;
+  delete incoming.hasPrivateApiKey;
+  delete incoming.privateApiKeyMasked;
+
+  // Preservar privateApiKey guardada si el cliente no envió una nueva clave
+  let finalPrivateKey = current.privateApiKey || '';
+  if (clearPrivate) {
+    finalPrivateKey = '';
+  } else if (typeof incoming.privateApiKey === 'string' && incoming.privateApiKey.trim().length > 0) {
+    finalPrivateKey = incoming.privateApiKey.trim();
+  }
+
+  const merged = {
+    ...DEFAULT_CASHEA_CONFIG,
+    ...current,
+    ...incoming,
+    privateApiKey: finalPrivateKey
+  };
+
+  if (usePostgres) {
+    try {
+      const existing = await pool.query('SELECT id FROM Configuracion_Empresa ORDER BY id DESC LIMIT 1');
+      if (existing.rowCount > 0) {
+        await pool.query(
+          'UPDATE Configuracion_Empresa SET cashea_config = $1 WHERE id = $2',
+          [JSON.stringify(merged), existing.rows[0].id]
+        );
+      }
+    } catch (err) {
+      console.error('Error en saveCasheaConfigDb (Postgres):', err.message);
+    }
+  }
+  writeJsonFile('cashea_config.json', merged);
   return merged;
 }
 

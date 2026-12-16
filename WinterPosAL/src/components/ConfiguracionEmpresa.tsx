@@ -13,6 +13,7 @@ import { useDialog } from '../hooks/useDialog';
 import { getLocalDateStr, formatBs } from '../utils';
 import { MasterPassModal } from './MasterPassModal';
 import DiagnosticoSistemaTab from './DiagnosticoSistemaTab';
+import IntegracionCasheaTab from './IntegracionCasheaTab';
 import { checkBiometricReaderStatus, captureBiometricFingerprint, matchFingerprintTemplates, getUserFingerprints } from '../biometricHelper';
 
 export const STANDARD_BIOMETRIC_FINGERS = [
@@ -198,7 +199,7 @@ export default function ConfiguracionEmpresa({
 }: ConfiguracionEmpresaProps) {
   const { showAlert, showConfirm } = useDialog();
   // Navigation tabs
-  const [activeTab, setActiveTab] = useState<'empresa' | 'usuarios' | 'perifericos' | 'db' | 'whatsapp' | 'pagomovil' | 'diagnostico'>('empresa');
+  const [activeTab, setActiveTab] = useState<'empresa' | 'usuarios' | 'perifericos' | 'db' | 'whatsapp' | 'pagomovil' | 'cashea' | 'diagnostico'>('empresa');
   const [subTabUsers, setSubTabUsers] = useState<'users' | 'roles' | 'sesiones' | 'politicas' | 'masterpass'>('users');
   const [showMasterPassModal, setShowMasterPassModal] = useState(false);
   const [masterPassTarget, setMasterPassTarget] = useState<'db' | 'diagnostico'>('db');
@@ -2414,6 +2415,19 @@ export default function ConfiguracionEmpresa({
           >
             <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
             Integración Pago Móvil
+          </button>
+        )}
+        {isAdmin && (
+          <button
+            onClick={() => setActiveTab('cashea')}
+            className={`px-4 py-2 rounded-t-lg font-bold text-xs uppercase font-sans border-t border-x transition-all flex items-center gap-1.5 ${
+              activeTab === 'cashea'
+                ? 'bg-white border-slate-200 text-amber-700 font-sans shadow-xs'
+                : 'bg-slate-50 border-transparent text-slate-500 hover:text-slate-700 font-sans'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+            Integración Cashea
           </button>
         )}
         {isAdmin && (
@@ -6962,6 +6976,11 @@ export default function ConfiguracionEmpresa({
         )}
 
           </div>
+        )}
+
+        {/* TAB 6B: INTEGRACIÓN CASHEA (MULTI-COMERCIO) */}
+        {activeTab === 'cashea' && isAdmin && (
+          <IntegracionCasheaTab />
         )}
 
         {/* TAB 7: DIAGNÓSTICO Y SISTEMA (SOLO ADMINISTRADOR) */}

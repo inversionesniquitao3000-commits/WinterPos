@@ -10338,6 +10338,7 @@ export default function CajaPOS({
         totalUSD={totalUSD}
         tasaBCV={tasaDia}
         clienteActual={selectedClient}
+        cartItems={saleItems}
         onConfirmCasheaSale={handleConfirmCasheaSale}
       />
 

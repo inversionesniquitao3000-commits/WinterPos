@@ -24,6 +24,7 @@ import {
   getDocumentosEmpresa, saveDocumentoEmpresa, updateDocumentoEmpresa, deleteDocumentoEmpresa,
   saveBdvMovements, getBdvMovements, validateBdvPayment, reconcileShiftPagoMovilDb,
   getPagoMovilConfigDb, savePagoMovilConfigDb,
+  getCasheaConfigDb, saveCasheaConfigDb,
   unpackBultoToDetal, getCombos, saveCombo, deleteCombo, saveBultoVinculo, getInventoryAbcReport,
   getDbResilienceStatus, forceReconnectPostgres, flushPendingTransactions,
   setSimulatedDbOutage, isSimulatedDbOutageActive, getPoolDiagnostics,
@@ -71,6 +72,17 @@ import { processFiscalSale, emitReporteX, emitReporteZ, checkFiscalStatus } from
 import { getDriveConfig, saveDriveConfig, uploadBackupToGoogleDrive } from './gdrive-service.js';
 import { getManagerKPIs, getManagerCajasLive, getManagerInventoryAlerts, getManagerFinancialSummary } from './manager-service.js';
 import { generateProductImage, saveUploadedImageBase64, searchProductImageCandidates, downloadAndSaveProductImage, IMAGES_DIR, getAllCandidateImageDirectories } from './ai-image-service.js';
+import {
+  CASHEA_LEVELS,
+  DEFAULT_CASHEA_CONFIG,
+  sanitizeCasheaConfigForClient,
+  calculateCasheaBreakdown,
+  buildCasheaCheckoutPayload,
+  getCasheaOrderFromApi,
+  confirmCasheaDownPaymentApi,
+  cancelCasheaOrderApi,
+  testCasheaConnection
+} from './cashea-service.js';
 
 import path from 'path';
 import fs from 'fs';
@@ -278,10 +290,42 @@ app.post('/api/ai/upload-manual-image', async (req, res) => {
 });
 
 // -------------------------------------------------------------
-// CASHEA FINANCING & BNPL ENDPOINTS
+// CASHEA FINANCING & BNPL ENDPOINTS (MULTI-MERCHANT CONFIGURABLE)
 // -------------------------------------------------------------
 app.get('/api/cashea/levels', (req, res) => {
   res.json({ success: true, levels: CASHEA_LEVELS });
+});
+
+app.get('/api/cashea/config', async (req, res) => {
+  try {
+    const [rawCfg, companyCfg] = await Promise.all([
+      getCasheaConfigDb(),
+      getCompanyConfig().catch(() => null)
+    ]);
+    const sanitized = sanitizeCasheaConfigForClient(rawCfg || DEFAULT_CASHEA_CONFIG);
+    if (!sanitized.merchantName && companyCfg?.nombre_comercio) {
+      sanitized.merchantName = companyCfg.nombre_comercio;
+    }
+    if (!sanitized.storeName && companyCfg?.nombre_comercio) {
+      sanitized.storeName = companyCfg.nombre_comercio;
+    }
+    res.json({ success: true, config: sanitized, levels: CASHEA_LEVELS });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/cashea/config', async (req, res) => {
+  try {
+    const saved = await saveCasheaConfigDb(req.body || {});
+    res.json({
+      success: true,
+      config: sanitizeCasheaConfigForClient(saved),
+      message: 'Configuración de Cashea guardada correctamente.'
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 app.post('/api/cashea/calcular', (req, res) => {
@@ -291,6 +335,81 @@ app.post('/api/cashea/calcular', (req, res) => {
     res.json({ success: true, ...breakdown });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/cashea/build-checkout-payload', async (req, res) => {
+  try {
+    const [casheaCfg, companyCfg] = await Promise.all([
+      getCasheaConfigDb(),
+      getCompanyConfig().catch(() => null)
+    ]);
+    const { cartItems = [], customerIdNumber = '', redirectUrl = '', deliveryMethod = 'IN_STORE' } = req.body || {};
+    const payload = buildCasheaCheckoutPayload({
+      config: casheaCfg,
+      companyConfig: companyCfg,
+      cartItems,
+      customerIdNumber,
+      redirectUrl,
+      deliveryMethod
+    });
+    res.json({
+      success: true,
+      publicApiKey: casheaCfg?.publicApiKey || '',
+      environment: casheaCfg?.environment || 'production',
+      payload
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/cashea/orders/:idNumber', async (req, res) => {
+  try {
+    const casheaCfg = await getCasheaConfigDb();
+    const result = await getCasheaOrderFromApi(casheaCfg, req.params.idNumber);
+    res.status(result.ok ? 200 : (result.status || 400)).json({ success: result.ok, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/cashea/orders/:idNumber/down-payment', async (req, res) => {
+  try {
+    const casheaCfg = await getCasheaConfigDb();
+    const { amount } = req.body || {};
+    const result = await confirmCasheaDownPaymentApi(casheaCfg, req.params.idNumber, amount);
+    res.status(result.ok ? 200 : (result.status || 400)).json({ success: result.ok, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/cashea/orders/:idNumber', async (req, res) => {
+  try {
+    const casheaCfg = await getCasheaConfigDb();
+    const result = await cancelCasheaOrderApi(casheaCfg, req.params.idNumber);
+    res.status(result.ok ? 200 : (result.status || 400)).json({ success: result.ok, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/cashea/test-connection', async (req, res) => {
+  try {
+    const stored = await getCasheaConfigDb();
+    const overrides = req.body || {};
+    const mergedForTest = {
+      ...stored,
+      ...overrides,
+      privateApiKey: (typeof overrides.privateApiKey === 'string' && overrides.privateApiKey.trim())
+        ? overrides.privateApiKey.trim()
+        : (stored.privateApiKey || '')
+    };
+    const result = await testCasheaConnection(mergedForTest);
+    res.json({ success: result.ok, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, ok: false, message: err.message });
   }
 });
 
@@ -1769,6 +1888,29 @@ app.post('/api/sales', async (req, res) => {
   try {
     const saleData = req.body;
 
+    // Validación anti-desbordamiento (evita códigos de barras escaneados por error en campos de pago)
+    const MAX_USD = 10000000;
+    const MAX_VES = 999999999999;
+    const totalUsdNum = Number(saleData?.totalUSD || 0);
+    const totalVesNum = Number(saleData?.totalVES || 0);
+    if (!Number.isFinite(totalUsdNum) || !Number.isFinite(totalVesNum) || Math.abs(totalUsdNum) > MAX_USD || Math.abs(totalVesNum) > MAX_VES) {
+      return res.status(400).json({
+        error: 'Monto total inválido o desproporcionado. Verifique los precios o cantidades antes de facturar.',
+        validationError: true
+      });
+    }
+    const rawPayments = Array.isArray(saleData?.payments) ? saleData.payments : [];
+    for (const p of rawPayments) {
+      const mUsd = Number(p?.montoUSD ?? p?.monto_entregado_usd ?? 0);
+      const mVes = Number(p?.montoVES ?? p?.monto_entregado_ves ?? 0);
+      if (!Number.isFinite(mUsd) || !Number.isFinite(mVes) || Math.abs(mUsd) > MAX_USD || Math.abs(mVes) > MAX_VES) {
+        return res.status(400).json({
+          error: `Monto de pago inválido en "${p?.metodo || p?.metodo_pago || 'Pago'}" (verifique que no se haya escaneado un código de barras en el monto).`,
+          validationError: true
+        });
+      }
+    }
+
     // Build unique sale fingerprint (prefer explicit client_uuid if provided by Offline-First frontend)
     const clientUuid = (saleData.client_uuid || saleData.clientUuid || '').trim();
     const clientDoc = saleData.client?.cedula_rif || saleData.client?.cedula || 'V-00000000';
@@ -1811,9 +1953,17 @@ app.post('/api/sales', async (req, res) => {
   } catch (err) {
     console.error('❌ Error crítico al registrar venta:', err.message);
     const msg = String(err.message || '');
-    const isValidation = msg.includes('Crédito insuficiente') || msg.includes('No se puede otorgar crédito');
+    const lowerMsg = msg.toLowerCase();
+    const isValidation =
+      msg.includes('Crédito insuficiente') ||
+      msg.includes('No se puede otorgar crédito') ||
+      lowerMsg.includes('desbordamiento de campo numeric') ||
+      lowerMsg.includes('numeric field overflow') ||
+      lowerMsg.includes('invalid input syntax for type numeric');
     res.status(isValidation ? 400 : 500).json({
-      error: msg || 'Error interno al registrar la venta.',
+      error: isValidation && (lowerMsg.includes('numeric') || lowerMsg.includes('desbordamiento'))
+        ? `Monto numérico fuera de rango (${msg}). Revise los valores de pago de la venta.`
+        : (msg || 'Error interno al registrar la venta.'),
       validationError: isValidation
     });
   }

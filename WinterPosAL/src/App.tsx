@@ -95,7 +95,7 @@ export default function App() {
   const isSyncingOfflineRef = useRef<boolean>(false);
   const prevDbConnectedRef = useRef<boolean>(true);
   const prevBackendPendingRef = useRef<number>(0);
-  const refreshLiveDataAfterRecoveryRef = useRef<() => void>(() => {});
+  const refreshLiveDataAfterRecoveryRef = useRef<() => void>(() => { });
 
   useEffect(() => {
     const handleFsChange = () => {
@@ -1822,7 +1822,7 @@ export default function App() {
           setProducts(freshProds.map(cleanProductObject));
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   };
 
   const handleUpdateProductStockBulk = async (
@@ -2557,19 +2557,19 @@ export default function App() {
           }
         }
       })
-      .catch(() => {});
+      .catch(() => { });
     fetch(getApiUrl('/productos'))
       .then(r => r.ok ? r.json() : null)
       .then(freshProds => { if (Array.isArray(freshProds)) setProducts(freshProds.map(cleanProductObject)); })
-      .catch(() => {});
+      .catch(() => { });
     fetch(getApiUrl('/abonos'))
       .then(r => r.ok ? r.json() : null)
       .then(freshAbonos => { if (Array.isArray(freshAbonos)) setAbonos(freshAbonos); })
-      .catch(() => {});
+      .catch(() => { });
     fetch(getApiUrl('/clientes'))
       .then(r => r.ok ? r.json() : null)
       .then(freshClients => { if (Array.isArray(freshClients)) setClients(freshClients); })
-      .catch(() => {});
+      .catch(() => { });
   };
   refreshLiveDataAfterRecoveryRef.current = refreshLiveDataAfterRecovery;
 
@@ -2664,12 +2664,17 @@ export default function App() {
                   : s
               ));
             }
-          } else if (res.status === 400) {
-            // Error permanente de validación de negocio: retirar de la cola para no bloquear las siguientes
-            removePendingSale(entry.client_uuid);
           } else {
-            markPendingSaleAttempt(entry.client_uuid, `HTTP ${res.status}`);
-            break;
+            const errData = await res.json().catch(() => ({} as any));
+            const errMsg = errData?.error || `HTTP ${res.status}`;
+            if (res.status === 400 || errData?.validationError) {
+              // Error permanente de validación o desbordamiento numérico: retirar de la cola para no bloquear cierres
+              console.warn(`⚠️ [OfflineQueue] Venta ${entry.client_uuid} descartada por validación permanente (${errMsg})`);
+              removePendingSale(entry.client_uuid);
+            } else {
+              markPendingSaleAttempt(entry.client_uuid, errMsg);
+              break;
+            }
           }
         } catch (netErr: any) {
           markPendingSaleAttempt(entry.client_uuid, netErr?.message || 'Error de red');
@@ -2870,7 +2875,7 @@ export default function App() {
                 qty: compDelta,
                 stock_anterior: cp.stock_actual,
                 stock_posterior: nextCompStock,
-                motivo: isDev 
+                motivo: isDev
                   ? `Devolución Combo: ${prod.description} (${totalCompQty}x ${cp.description}) [${confirmedSale.factura_nro}]`
                   : `Venta Combo: ${prod.description} (${totalCompQty}x ${cp.description}) [${confirmedSale.factura_nro}]`,
                 usuario: currentUser?.nombre || 'SISTEMA'
@@ -2937,7 +2942,7 @@ export default function App() {
             setProducts(freshProds.map(cleanProductObject));
           }
         })
-        .catch(() => {});
+        .catch(() => { });
 
       fetch(getApiUrl('/movements'))
         .then(r => r.ok ? r.json() : null)
@@ -2946,7 +2951,7 @@ export default function App() {
             setMovements(freshMovs);
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
 
     // 3. Increment/Decrement client pending balance if Credit was used
@@ -3344,7 +3349,7 @@ export default function App() {
   if (isMobileMode && hasModulePermission('movil', 'ver')) {
     return (
       <Suspense fallback={<div className="flex items-center justify-center min-h-screen bg-slate-950 text-white"><div className="w-8 h-8 border-4 border-sky-500 border-t-transparent rounded-full animate-spin"></div></div>}>
-        <MobileApp 
+        <MobileApp
           onSwitchToDesktop={() => setIsMobileMode(false)}
           products={products}
           clients={clients}
@@ -3543,8 +3548,8 @@ export default function App() {
           <button
             onClick={() => setActiveTab('caja')}
             className={`flex items-center gap-2 px-4 sm:px-5 py-2.5 sm:py-3 text-sm sm:text-[15px] font-black font-sans rounded-lg transition-all active:scale-[0.98] cursor-pointer ${activeTab === 'caja'
-                ? 'tab-grad-caja text-white shadow-md ring-1 ring-white/20'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+              ? 'tab-grad-caja text-white shadow-md ring-1 ring-white/20'
+              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
               }`}
           >
             <ShoppingBag className="w-5 h-5 flex-shrink-0" />
@@ -3556,8 +3561,8 @@ export default function App() {
           <button
             onClick={() => setActiveTab('inventario')}
             className={`flex items-center gap-2 px-4 sm:px-5 py-2.5 sm:py-3 text-sm sm:text-[15px] font-black font-sans rounded-lg transition-all active:scale-[0.98] cursor-pointer ${activeTab === 'inventario'
-                ? 'tab-grad-inventario text-white shadow-md ring-1 ring-white/20'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+              ? 'tab-grad-inventario text-white shadow-md ring-1 ring-white/20'
+              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
               }`}
           >
             <Package className="w-5 h-5 flex-shrink-0" />
@@ -3569,8 +3574,8 @@ export default function App() {
           <button
             onClick={() => setActiveTab('ventas')}
             className={`flex items-center gap-2 px-4 sm:px-5 py-2.5 sm:py-3 text-sm sm:text-[15px] font-black font-sans rounded-lg transition-all active:scale-[0.98] cursor-pointer ${activeTab === 'ventas'
-                ? 'tab-grad-ventas text-white shadow-md ring-1 ring-white/20'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+              ? 'tab-grad-ventas text-white shadow-md ring-1 ring-white/20'
+              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
               }`}
           >
             <History className="w-5 h-5 flex-shrink-0" />
@@ -3582,8 +3587,8 @@ export default function App() {
           <button
             onClick={() => setActiveTab('clientes')}
             className={`flex items-center gap-2 px-4 sm:px-5 py-2.5 sm:py-3 text-sm sm:text-[15px] font-black font-sans rounded-lg transition-all active:scale-[0.98] cursor-pointer ${activeTab === 'clientes'
-                ? 'tab-grad-clientes text-white shadow-md ring-1 ring-white/20'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+              ? 'tab-grad-clientes text-white shadow-md ring-1 ring-white/20'
+              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
               }`}
           >
             <Users className="w-5 h-5 flex-shrink-0" />
@@ -3595,8 +3600,8 @@ export default function App() {
           <button
             onClick={() => setActiveTab('proveedores')}
             className={`flex items-center gap-2 px-4 sm:px-5 py-2.5 sm:py-3 text-sm sm:text-[15px] font-black font-sans rounded-lg transition-all active:scale-[0.98] cursor-pointer ${activeTab === 'proveedores'
-                ? 'tab-grad-proveedores text-white shadow-md ring-1 ring-white/20'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+              ? 'tab-grad-proveedores text-white shadow-md ring-1 ring-white/20'
+              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
               }`}
           >
             <Truck className="w-5 h-5 flex-shrink-0" />
@@ -3615,8 +3620,8 @@ export default function App() {
               }
             }}
             className={`flex items-center gap-2 px-4 sm:px-5 py-2.5 sm:py-3 text-sm sm:text-[15px] font-black font-sans rounded-lg transition-all active:scale-[0.98] cursor-pointer ${activeTab === 'inversiones'
-                ? 'tab-grad-inversiones text-white shadow-md ring-1 ring-white/20'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+              ? 'tab-grad-inversiones text-white shadow-md ring-1 ring-white/20'
+              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
               }`}
             title="Módulo de Control de Inversiones y Accionistas [F6] (Requiere Master Pass)"
           >
@@ -3630,8 +3635,8 @@ export default function App() {
           <button
             onClick={() => setActiveTab('documentos')}
             className={`flex items-center gap-2 px-4 sm:px-5 py-2.5 sm:py-3 text-sm sm:text-[15px] font-black font-sans rounded-lg transition-all active:scale-[0.98] cursor-pointer ${activeTab === 'documentos'
-                ? 'tab-grad-documentos text-white shadow-md ring-1 ring-white/20'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+              ? 'tab-grad-documentos text-white shadow-md ring-1 ring-white/20'
+              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
               }`}
             title="Bóveda de Documentos Legales y Fiscales de la Empresa [F7]"
           >
@@ -3644,8 +3649,8 @@ export default function App() {
           <button
             onClick={() => setActiveTab('tasa')}
             className={`flex items-center gap-2 px-4 sm:px-5 py-2.5 sm:py-3 text-sm sm:text-[15px] font-black font-sans rounded-lg transition-all active:scale-[0.98] cursor-pointer ${activeTab === 'tasa'
-                ? 'tab-grad-tasa text-white shadow-md ring-1 ring-white/20'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+              ? 'tab-grad-tasa text-white shadow-md ring-1 ring-white/20'
+              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
               }`}
           >
             <TrendingUp className="w-5 h-5 flex-shrink-0" />
@@ -3657,8 +3662,8 @@ export default function App() {
           <button
             onClick={() => setActiveTab('config')}
             className={`flex items-center gap-2 px-4 sm:px-5 py-2.5 sm:py-3 text-sm sm:text-[15px] font-black font-sans rounded-lg transition-all active:scale-[0.98] cursor-pointer ${activeTab === 'config'
-                ? 'tab-grad-config text-white shadow-md ring-1 ring-white/20'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+              ? 'tab-grad-config text-white shadow-md ring-1 ring-white/20'
+              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
               }`}
           >
             <Settings className="w-5 h-5 flex-shrink-0" />
@@ -4086,8 +4091,8 @@ export default function App() {
                   type="button"
                   onClick={() => setReprintCurrency('USD')}
                   className={`px-3 py-1 text-[11px] font-extrabold font-sans rounded-md transition-all ${reprintCurrency === 'USD'
-                      ? 'bg-emerald-600 text-white shadow'
-                      : 'text-slate-400 hover:text-white'
+                    ? 'bg-emerald-600 text-white shadow'
+                    : 'text-slate-400 hover:text-white'
                     }`}
                 >
                   💵 $ (USD)
@@ -4096,8 +4101,8 @@ export default function App() {
                   type="button"
                   onClick={() => setReprintCurrency('VES')}
                   className={`px-3 py-1 text-[11px] font-extrabold font-sans rounded-md transition-all ${reprintCurrency === 'VES'
-                      ? 'bg-blue-600 text-white shadow'
-                      : 'text-slate-400 hover:text-white'
+                    ? 'bg-blue-600 text-white shadow'
+                    : 'text-slate-400 hover:text-white'
                     }`}
                 >
                   🇻🇪 Bs (VES)

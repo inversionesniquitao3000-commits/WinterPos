@@ -1824,8 +1824,36 @@ export default function Inventario({
   const [kardexFilterByRange, setKardexFilterByRange] = useState(true);
   const [kardexStartDate, setKardexStartDate] = useState(getTodayLocalDateStr);
   const [kardexEndDate, setKardexEndDate] = useState(getTodayLocalDateStr);
-  const [kardexTypeFilter, setKardexTypeFilter] = useState('todos');
-  const [kardexOperatorFilter, setKardexOperatorFilter] = useState('todos');
+  const [kardexTypeFilter, setKardexTypeFilter] = useState<string[]>([]);
+  const [kardexOperatorFilter, setKardexOperatorFilter] = useState<string[]>([]);
+  const [kardexOpenDropdown, setKardexOpenDropdown] = useState<'type' | 'operator' | null>(null);
+  const kardexDropdownsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!kardexOpenDropdown) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (kardexDropdownsRef.current && !kardexDropdownsRef.current.contains(e.target as Node)) {
+        setKardexOpenDropdown(null);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setKardexOpenDropdown(null);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [kardexOpenDropdown]);
+
+  const toggleKardexType = useCallback((val: string) => {
+    setKardexTypeFilter(prev => prev.includes(val) ? prev.filter(x => x !== val) : [...prev, val]);
+  }, []);
+
+  const toggleKardexOperator = useCallback((val: string) => {
+    setKardexOperatorFilter(prev => prev.includes(val) ? prev.filter(x => x !== val) : [...prev, val]);
+  }, []);
   const [kardexPage, setKardexPage] = useState(1);
   const [kardexPageSize, setKardexPageSize] = useState(100);
   const [kardexSort, setKardexSort] = useState<{
@@ -2803,6 +2831,31 @@ export default function Inventario({
     return Array.from(ops).sort();
   }, [safeMovements]);
 
+  const kardexTypesList = useMemo(() => {
+    const defaults: Array<{ value: string; label: string }> = [
+      { value: 'Venta', label: 'Venta' },
+      { value: 'Devolucion', label: 'Devolución' },
+      { value: 'Merma', label: 'Merma' },
+      { value: 'Entrada', label: 'Entrada' },
+      { value: 'Salida', label: 'Salida' },
+      { value: 'Entrada Rápida', label: 'Entrada Rápida' },
+      { value: 'Ajuste', label: 'Ajuste' }
+    ];
+    const seen = new Set<string>(['venta', 'devolucion', 'devolución', 'merma', 'entrada', 'salida', 'entrada rápida', 'ajuste']);
+    const extras: Array<{ value: string; label: string }> = [];
+    safeMovements.forEach(m => {
+      const raw = (m?.type || '').trim();
+      if (!raw) return;
+      const key = raw.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        extras.push({ value: raw, label: raw });
+      }
+    });
+    extras.sort((a, b) => a.label.localeCompare(b.label, 'es'));
+    return [...defaults, ...extras];
+  }, [safeMovements]);
+
   // Índice O(1) para identificar productos a granel sin búsquedas lineales O(N*M) por cada fila del Kardex
   const bulkProductLookup = useMemo(() => {
     const codes = new Set<string>();
@@ -2842,8 +2895,21 @@ export default function Inventario({
     if (activeSubTab !== 'movimientos') return [];
 
     const term = deferredKardexSearch.trim().toLowerCase();
-    const fType = kardexTypeFilter !== 'todos' ? kardexTypeFilter.toLowerCase() : '';
-    const fOp = kardexOperatorFilter !== 'todos' ? kardexOperatorFilter.trim() : '';
+    let typeSet: Set<string> | null = null;
+    if (kardexTypeFilter.length > 0) {
+      typeSet = new Set<string>();
+      for (let t = 0; t < kardexTypeFilter.length; t++) {
+        const low = kardexTypeFilter[t].toLowerCase();
+        typeSet.add(low);
+        if (low === 'devolucion' || low === 'devolución') {
+          typeSet.add('devolucion');
+          typeSet.add('devolución');
+        }
+      }
+    }
+    const opSet: Set<string> | null = kardexOperatorFilter.length > 0
+      ? new Set(kardexOperatorFilter.map(o => o.trim()))
+      : null;
 
     // Filtrado en una sola pasada O(N) antes de ordenar (evita clonar arrays 5 veces y crear cientos de miles de new Date())
     const result: InventoryMovement[] = [];
@@ -2858,16 +2924,12 @@ export default function Inventario({
         if (kardexEndDate && mDate > kardexEndDate) continue;
       }
 
-      if (fType) {
+      if (typeSet) {
         const mType = (m.type || '').toLowerCase();
-        if (fType === 'devolucion') {
-          if (mType !== 'devolucion' && mType !== 'devolución') continue;
-        } else if (mType !== fType) {
-          continue;
-        }
+        if (!typeSet.has(mType)) continue;
       }
 
-      if (fOp && (m.usuario || '').trim() !== fOp) continue;
+      if (opSet && !opSet.has((m.usuario || '').trim())) continue;
 
       if (term) {
         const matchCode = (m.productCode || '').toLowerCase().includes(term);
@@ -6618,7 +6680,7 @@ export default function Inventario({
               </div>
 
               <div className="flex items-center gap-2">
-                {(kardexSearchTerm || !kardexFilterByRange || kardexStartDate !== getTodayLocalDateStr() || kardexEndDate !== getTodayLocalDateStr() || kardexTypeFilter !== 'todos' || kardexOperatorFilter !== 'todos') && (
+                {(kardexSearchTerm || !kardexFilterByRange || kardexStartDate !== getTodayLocalDateStr() || kardexEndDate !== getTodayLocalDateStr() || kardexTypeFilter.length > 0 || kardexOperatorFilter.length > 0) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -6626,8 +6688,9 @@ export default function Inventario({
                       setKardexFilterByRange(true);
                       setKardexStartDate(getTodayLocalDateStr());
                       setKardexEndDate(getTodayLocalDateStr());
-                      setKardexTypeFilter('todos');
-                      setKardexOperatorFilter('todos');
+                      setKardexTypeFilter([]);
+                      setKardexOperatorFilter([]);
+                      setKardexOpenDropdown(null);
                     }}
                     className="text-[10px] text-rose-600 hover:text-rose-800 font-sans font-bold bg-rose-50 border border-rose-200 px-2 py-0.5 rounded flex items-center gap-1 cursor-pointer transition-all active:scale-95"
                     title="Restablecer búsqueda a movimientos del día de hoy"
@@ -6733,40 +6796,196 @@ export default function Inventario({
                 </div>
               </div>
 
-              {/* Filtro por Tipo de Movimiento */}
-              <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-lg px-2 py-1 shadow-xs min-w-[130px]">
-                <span className="text-[10px] text-slate-400 font-bold uppercase flex-shrink-0">Tipo:</span>
-                <select
-                  value={kardexTypeFilter}
-                  onChange={(e) => setKardexTypeFilter(e.target.value)}
-                  className="w-full bg-transparent text-[11px] text-slate-800 font-sans focus:outline-none font-medium cursor-pointer"
-                >
-                  <option value="todos">Todos los Tipos</option>
-                  <option value="Venta">Venta</option>
-                  <option value="Devolucion">Devolución</option>
-                  <option value="Merma">Merma</option>
-                  <option value="Entrada">Entrada</option>
-                  <option value="Salida">Salida</option>
-                  <option value="Entrada Rápida">Entrada Rápida</option>
-                  <option value="Ajuste">Ajuste</option>
-                </select>
-              </div>
+              {/* Filtros Multiselección: Tipo de Movimiento y Operador */}
+              <div ref={kardexDropdownsRef} className="flex flex-wrap items-center gap-2">
+                {/* Multiselección TIPO */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setKardexOpenDropdown(prev => prev === 'type' ? null : 'type')}
+                    className={`flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 shadow-xs min-w-[155px] border text-[11px] font-sans transition-all cursor-pointer ${
+                      kardexTypeFilter.length > 0
+                        ? 'bg-indigo-50 border-indigo-400 text-indigo-900 font-bold'
+                        : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400 font-medium'
+                    }`}
+                    title="Seleccionar uno o varios tipos de movimiento"
+                  >
+                    <span className="flex items-center gap-1.5 truncate">
+                      <span className="text-[10px] text-slate-400 font-bold uppercase flex-shrink-0">Tipo:</span>
+                      <span className="truncate">
+                        {kardexTypeFilter.length === 0
+                          ? 'Todos los Tipos'
+                          : kardexTypeFilter.length === 1
+                            ? (kardexTypesList.find(t => t.value === kardexTypeFilter[0])?.label || kardexTypeFilter[0])
+                            : `${kardexTypeFilter.length} tipos`} 
+                      </span>
+                    </span>
+                    <ChevronDown className={`w-3.5 h-3.5 flex-shrink-0 transition-transform ${kardexOpenDropdown === 'type' ? 'rotate-180 text-indigo-600' : 'text-slate-400'}`} />
+                  </button>
 
-              {/* Filtro por Operador */}
-              <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-lg px-2 py-1 shadow-xs min-w-[140px]">
-                <span className="text-[10px] text-slate-400 font-bold uppercase flex-shrink-0">Operador:</span>
-                <select
-                  value={kardexOperatorFilter}
-                  onChange={(e) => setKardexOperatorFilter(e.target.value)}
-                  className="w-full bg-transparent text-[11px] text-slate-800 font-sans focus:outline-none font-medium cursor-pointer"
-                >
-                  <option value="todos">Todos los Operadores</option>
-                  {kardexOperatorsList.map(op => (
-                    <option key={op} value={op}>{op}</option>
-                  ))}
-                </select>
+                  {kardexOpenDropdown === 'type' && (
+                    <div className="absolute right-0 mt-1.5 w-60 bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden animate-fade-in">
+                      <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                        <span className="text-[10px] font-black uppercase text-slate-500">Tipos ({kardexTypeFilter.length === 0 ? 'Todos' : kardexTypeFilter.length})</span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setKardexTypeFilter(kardexTypesList.map(t => t.value))}
+                            className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                          >
+                            Marcar todos
+                          </button>
+                          {kardexTypeFilter.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setKardexTypeFilter([])}
+                              className="text-[10px] font-bold text-rose-600 hover:text-rose-800 cursor-pointer"
+                            >
+                              Limpiar
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="max-h-60 overflow-y-auto p-1.5 space-y-0.5">
+                        {kardexTypesList.map(opt => {
+                          const checked = kardexTypeFilter.includes(opt.value);
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => toggleKardexType(opt.value)}
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[11px] transition-all cursor-pointer ${
+                                checked
+                                  ? 'bg-indigo-50 text-indigo-900 font-bold'
+                                  : 'text-slate-700 hover:bg-slate-100 font-medium'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 truncate">
+                                <span className={`w-4 h-4 rounded border flex items-center justify-center flex-shrink-0 transition-all ${
+                                  checked ? 'bg-indigo-600 border-indigo-600 text-white' : 'bg-white border-slate-300'
+                                }`}>
+                                  {checked && <Check className="w-3 h-3" />}
+                                </span>
+                                <span className="truncate">{opt.label}</span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Multiselección OPERADOR */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setKardexOpenDropdown(prev => prev === 'operator' ? null : 'operator')}
+                    className={`flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 shadow-xs min-w-[175px] border text-[11px] font-sans transition-all cursor-pointer ${
+                      kardexOperatorFilter.length > 0
+                        ? 'bg-emerald-50 border-emerald-400 text-emerald-900 font-bold'
+                        : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400 font-medium'
+                    }`}
+                    title="Seleccionar uno o varios operadores"
+                  >
+                    <span className="flex items-center gap-1.5 truncate">
+                      <span className="text-[10px] text-slate-400 font-bold uppercase flex-shrink-0">Operador:</span>
+                      <span className="truncate">
+                        {kardexOperatorFilter.length === 0
+                          ? 'Todos los Operadores'
+                          : kardexOperatorFilter.length === 1
+                            ? kardexOperatorFilter[0]
+                            : `${kardexOperatorFilter.length} operadores`}
+                      </span>
+                    </span>
+                    <ChevronDown className={`w-3.5 h-3.5 flex-shrink-0 transition-transform ${kardexOpenDropdown === 'operator' ? 'rotate-180 text-emerald-600' : 'text-slate-400'}`} />
+                  </button>
+
+                  {kardexOpenDropdown === 'operator' && (
+                    <div className="absolute right-0 mt-1.5 w-64 bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden animate-fade-in">
+                      <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                        <span className="text-[10px] font-black uppercase text-slate-500">Operadores ({kardexOperatorFilter.length === 0 ? 'Todos' : kardexOperatorFilter.length})</span>
+                        <div className="flex items-center gap-2">
+                          {kardexOperatorsList.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setKardexOperatorFilter([...kardexOperatorsList])}
+                              className="text-[10px] font-bold text-emerald-700 hover:text-emerald-900 cursor-pointer"
+                            >
+                              Marcar todos
+                            </button>
+                          )}
+                          {kardexOperatorFilter.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setKardexOperatorFilter([])}
+                              className="text-[10px] font-bold text-rose-600 hover:text-rose-800 cursor-pointer"
+                            >
+                              Limpiar
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="max-h-60 overflow-y-auto p-1.5 space-y-0.5">
+                        {kardexOperatorsList.length === 0 ? (
+                          <div className="px-3 py-4 text-center text-[11px] text-slate-400">Sin operadores registrados</div>
+                        ) : (
+                          kardexOperatorsList.map(op => {
+                            const checked = kardexOperatorFilter.includes(op);
+                            return (
+                              <button
+                                key={op}
+                                type="button"
+                                onClick={() => toggleKardexOperator(op)}
+                                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[11px] transition-all cursor-pointer ${
+                                  checked
+                                    ? 'bg-emerald-50 text-emerald-900 font-bold'
+                                    : 'text-slate-700 hover:bg-slate-100 font-medium'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 truncate">
+                                  <span className={`w-4 h-4 rounded border flex items-center justify-center flex-shrink-0 transition-all ${
+                                    checked ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-slate-300'
+                                  }`}>
+                                    {checked && <Check className="w-3 h-3" />}
+                                  </span>
+                                  <span className="truncate">{op}</span>
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
+
+            {/* Chips visuales de filtros multiselección activos */}
+            {(kardexTypeFilter.length > 0 || kardexOperatorFilter.length > 0) && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-1 font-sans">
+                {kardexTypeFilter.map(val => {
+                  const lbl = kardexTypesList.find(t => t.value === val)?.label || val;
+                  return (
+                    <span key={`type-${val}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-bold">
+                      <span>Tipo: {lbl}</span>
+                      <button type="button" onClick={() => toggleKardexType(val)} className="hover:text-indigo-950 cursor-pointer" title="Quitar filtro">
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  );
+                })}
+                {kardexOperatorFilter.map(op => (
+                  <span key={`op-${op}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
+                    <span>Op: {op}</span>
+                    <button type="button" onClick={() => toggleKardexOperator(op)} className="hover:text-emerald-950 cursor-pointer" title="Quitar filtro">
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
 
           <div ref={kardexScrollRef} className="flex-1 min-h-0 overflow-y-auto">

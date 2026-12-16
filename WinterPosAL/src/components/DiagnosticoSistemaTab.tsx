@@ -23,10 +23,17 @@ import {
   FlaskConical,
   Power,
   Loader2,
-  Crown
+  Crown,
+  Trash2
 } from 'lucide-react';
 import { getApiBaseUrl } from '../utils';
-import { getPendingSalesCount } from '../offlineQueue';
+import {
+  getPendingSalesCount,
+  getPendingSalesQueue,
+  removePendingSale,
+  markPendingSaleAttempt,
+  type PendingSaleEntry
+} from '../offlineQueue';
 import { useDialog } from '../hooks/useDialog';
 
 interface DiagnosticoSistemaTabProps {
@@ -74,6 +81,7 @@ export default function DiagnosticoSistemaTab({ authToken, onLock, onSystemRecov
   const [activeLogTab, setActiveLogTab] = useState<'pg_events' | 'wal' | 'server_logs'>('pg_events');
   const [isWaitingNodeRestart, setIsWaitingNodeRestart] = useState(false);
   const [localQueueCount, setLocalQueueCount] = useState<number>(() => getPendingSalesCount());
+  const [localQueueEntries, setLocalQueueEntries] = useState<PendingSaleEntry[]>(() => getPendingSalesQueue());
   const masterPassRef = useRef(masterPass);
   masterPassRef.current = masterPass;
 
@@ -83,7 +91,9 @@ export default function DiagnosticoSistemaTab({ authToken, onLock, onSystemRecov
     const pass = masterPassRef.current;
     if (!pass) return;
     if (!silent) setIsLoadingDiag(true);
-    setLocalQueueCount(getPendingSalesCount());
+    const localQ = getPendingSalesQueue();
+    setLocalQueueEntries(localQ);
+    setLocalQueueCount(localQ.length);
     try {
       const res = await fetch(`${apiBase}/admin/system/diagnostics`, {
         headers: { 'x-master-pass': pass, 'x-admin-token': pass }
@@ -134,6 +144,71 @@ export default function DiagnosticoSistemaTab({ authToken, onLock, onSystemRecov
     }, intervalMs);
     return () => clearInterval(timer);
   }, [isUnlocked, autoRefresh, isWaitingNodeRestart, fetchDiagnostics]);
+
+  const refreshLocalQueueState = () => {
+    const q = getPendingSalesQueue();
+    setLocalQueueEntries(q);
+    setLocalQueueCount(q.length);
+  };
+
+  const handleRetryLocalEntry = async (entry: PendingSaleEntry) => {
+    setBusyAction(`retry_local_${entry.client_uuid}`);
+    try {
+      const res = await fetch(`${apiBase}/sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(entry.sale)
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (res.ok) {
+        removePendingSale(entry.client_uuid);
+        refreshLocalQueueState();
+        setActionFeedback({
+          type: 'success',
+          title: 'Venta Sincronizada desde Cola Navegador',
+          message: `Ticket ${data?.factura_nro || entry.sale?.factura_nro || entry.client_uuid} enviado correctamente a PostgreSQL.`
+        });
+        if (onSystemRecovered) onSystemRecovered();
+        await fetchDiagnostics(true);
+      } else {
+        const errMsg = data?.error || `HTTP ${res.status}`;
+        markPendingSaleAttempt(entry.client_uuid, errMsg);
+        refreshLocalQueueState();
+        setActionFeedback({
+          type: 'error',
+          title: `Error al reintentar (${res.status})`,
+          message: errMsg
+        });
+      }
+    } catch (err: any) {
+      const errMsg = err?.message || 'Error de red';
+      markPendingSaleAttempt(entry.client_uuid, errMsg);
+      refreshLocalQueueState();
+      setActionFeedback({
+        type: 'error',
+        title: 'Error de conexión al reintentar',
+        message: errMsg
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDiscardLocalEntry = async (entry: PendingSaleEntry) => {
+    const ok = await showConfirm(
+      `¿Desea descartar de la cola local del navegador el ticket "${entry.sale?.factura_nro || entry.client_uuid}" ($${Number(entry.sale?.totalUSD || 0).toFixed(2)})?\n\nÚltimo error: ${entry.lastError || 'Sin detalle'}\n\nUse esto únicamente si ya verificó que la venta tiene un error de datos irrecuperable o ya fue facturada nuevamente.`,
+      'Descartar Ticket de Cola Navegador'
+    );
+    if (!ok) return;
+    removePendingSale(entry.client_uuid);
+    refreshLocalQueueState();
+    setActionFeedback({
+      type: 'warning',
+      title: 'Ticket Descartado de Cola Navegador',
+      message: `Se retiró "${entry.sale?.factura_nro || entry.client_uuid}" del respaldo local de este navegador.`
+    });
+    if (onSystemRecovered) onSystemRecovered();
+  };
 
   const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1043,7 +1118,7 @@ export default function DiagnosticoSistemaTab({ authToken, onLock, onSystemRecov
                 activeLogTab === 'wal' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-200'
               }`}
             >
-              Cola WAL ({diag?.wal?.pendingCount || 0})
+              Cola WAL ({(diag?.wal?.pendingCount || 0) + localQueueEntries.length})
             </button>
             <button
               type="button"
@@ -1076,13 +1151,74 @@ export default function DiagnosticoSistemaTab({ authToken, onLock, onSystemRecov
           )}
 
           {activeLogTab === 'wal' && (
-            (diag?.wal?.pendingEntries || []).length === 0 && (diag?.wal?.deadLetterEntries || []).length === 0 ? (
-              <div className="text-emerald-400 py-4 text-center">✅ Cola WAL 100% limpia (0 transacciones pendientes, 0 en deadletter).</div>
+            (diag?.wal?.pendingEntries || []).length === 0 &&
+            (diag?.wal?.deadLetterEntries || []).length === 0 &&
+            localQueueEntries.length === 0 ? (
+              <div className="text-emerald-400 py-4 text-center">✅ Cola WAL del Servidor y Cola Navegador 100% limpias (0 pendientes, 0 en deadletter).</div>
             ) : (
-              <>
+              <div className="space-y-2.5">
+                {localQueueEntries.length > 0 && (
+                  <div className="bg-amber-950/50 border border-amber-700/60 rounded-lg p-2.5 space-y-2">
+                    <div className="flex items-center justify-between text-amber-300 font-bold text-[11px]">
+                      <span>🌐 COLA LOCAL DEL NAVEGADOR (localStorage · {localQueueEntries.length})</span>
+                      <span className="text-[10px] text-amber-200/80">Pendientes por subir desde esta PC</span>
+                    </div>
+                    {localQueueEntries.map((entry) => (
+                      <div
+                        key={entry.client_uuid}
+                        className="bg-slate-900/90 border border-slate-700 rounded-lg p-2 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="space-y-0.5 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-amber-300 font-bold">
+                              {entry.sale?.factura_nro || entry.client_uuid.slice(0, 12)}
+                            </span>
+                            <span className="text-emerald-300 font-bold">
+                              ${Number(entry.sale?.totalUSD || 0).toFixed(2)}
+                            </span>
+                            <span className="text-slate-400">
+                              · Operador: {(entry.sale as any)?.operatorName || (entry.sale as any)?.usuario_nombre || 'Caja'}
+                            </span>
+                            <span className="text-slate-400">
+                              · Intentos: {entry.attempts || 0}
+                            </span>
+                            <span className="text-slate-500">
+                              ({new Date(entry.enqueuedAt).toLocaleString('es-VE')})
+                            </span>
+                          </div>
+                          {entry.lastError && (
+                            <div className="text-rose-300 text-[10px] break-all">
+                              Último error: {entry.lastError}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => handleRetryLocalEntry(entry)}
+                            className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${busyAction === `retry_local_${entry.client_uuid}` ? 'animate-spin' : ''}`} />
+                            Reintentar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => handleDiscardLocalEntry(entry)}
+                            className="px-2.5 py-1 bg-rose-700 hover:bg-rose-600 disabled:opacity-50 text-white rounded text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Descartar
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {(diag?.wal?.pendingEntries || []).map((tx: any, idx: number) => (
                   <div key={`p-${idx}`} className="border-b border-slate-800 pb-1">
-                    <span className="text-amber-300 font-bold">[PENDIENTE {tx.type?.toUpperCase()}]</span>{' '}
+                    <span className="text-amber-300 font-bold">[WAL SERVIDOR {tx.type?.toUpperCase()}]</span>{' '}
                     <span className="text-sky-300">{tx.factura_nro || tx.client_uuid}</span>{' '}
                     {tx.total_usd !== null && <span>· ${Number(tx.total_usd).toFixed(2)}</span>}{' '}
                     <span className="text-slate-400">({tx.enqueuedAt})</span>
@@ -1093,7 +1229,7 @@ export default function DiagnosticoSistemaTab({ authToken, onLock, onSystemRecov
                     <span className="font-bold">[DEADLETTER {tx.type?.toUpperCase()}]</span> {tx.reason} ({tx.failedAt})
                   </div>
                 ))}
-              </>
+              </div>
             )
           )}
 
