@@ -29,9 +29,9 @@ export default function LoginTerminal({ onLoginSuccess, systemUsers, companyConf
     const browserHost = window.location.hostname;
     const isLocalHost = browserHost === 'localhost' || browserHost === '127.0.0.1';
     if (!isLocalHost) return browserHost;
-    const saved = localStorage.getItem('pos_lan_ip');
-    if (saved) return saved;
-    return '127.0.0.1';
+    const saved = (localStorage.getItem('pos_lan_ip') || '').trim();
+    if (saved && saved !== '127.0.0.1' && saved.toLowerCase() !== 'localhost') return saved;
+    return '';
   });
   const [serverPort, setServerPort] = useState(() => {
     const saved = localStorage.getItem('pos_lan_port');
@@ -45,6 +45,32 @@ export default function LoginTerminal({ onLoginSuccess, systemUsers, companyConf
     const saved = localStorage.getItem('pos_terminal_name');
     return saved || 'CAJA_01';
   });
+
+  // Mantener los campos del panel de red sincronizados cuando se restaura configuración desde disco
+  useEffect(() => {
+    const syncLanInputsFromStorage = () => {
+      const browserHost = window.location.hostname;
+      const isLocalHost = browserHost === 'localhost' || browserHost === '127.0.0.1';
+      const savedMode = localStorage.getItem('pos_db_mode') || (isLocalHost ? 'local' : 'remote');
+      const savedIp = (localStorage.getItem('pos_lan_ip') || '').trim();
+      const savedPort = localStorage.getItem('pos_lan_port') || '5000';
+      const savedTerm = localStorage.getItem('pos_terminal_name') || 'CAJA_01';
+
+      setDbMode(savedMode);
+      setServerPort(savedPort);
+      setTerminalNameState(savedTerm);
+      if (!isLocalHost) {
+        setServerIP(browserHost);
+      } else if (savedIp && savedIp !== '127.0.0.1' && savedIp.toLowerCase() !== 'localhost') {
+        setServerIP(savedIp);
+      }
+    };
+    window.addEventListener('pos_terminal_changed', syncLanInputsFromStorage);
+    if (showConfig) {
+      syncLanInputsFromStorage();
+    }
+    return () => window.removeEventListener('pos_terminal_changed', syncLanInputsFromStorage);
+  }, [showConfig]);
   
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -438,11 +464,21 @@ export default function LoginTerminal({ onLoginSuccess, systemUsers, companyConf
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    const finalTerminal = terminalNameState.trim().toUpperCase() || 'CAJA_01';
-    const targetIP = serverIP.trim() || 'localhost';
+    const finalTerminal = terminalNameState.trim().toUpperCase() || (dbMode === 'remote' ? 'CAJA_02' : 'CAJA_01');
+    const targetIP = serverIP.trim();
     const targetPort = serverPort.trim() || '5000';
 
     if (dbMode === 'remote') {
+      const lowerIp = targetIP.toLowerCase();
+      if (!targetIP || lowerIp === '127.0.0.1' || lowerIp === 'localhost' || lowerIp === '0.0.0.0') {
+        showAlert(
+          'En modo "Otra Computadora (Red LAN)" debe ingresar la dirección IP de la caja principal (por ejemplo: 192.168.11.99).\n\nNo utilice 127.0.0.1 ni localhost porque eso apunta a esta misma computadora.',
+          'IP de Servidor Inválida',
+          'warning'
+        );
+        return;
+      }
+
       setIsTestingConnection(true);
       try {
         const controller = new AbortController();
@@ -471,17 +507,45 @@ export default function LoginTerminal({ onLoginSuccess, systemUsers, companyConf
       setIsTestingConnection(false);
     }
 
-    localStorage.setItem('pos_lan_ip', targetIP);
+    if (dbMode === 'remote') {
+      localStorage.setItem('pos_lan_ip', targetIP);
+    } else {
+      localStorage.removeItem('pos_lan_ip');
+    }
     localStorage.setItem('pos_lan_port', targetPort);
     localStorage.setItem('pos_db_mode', dbMode);
     localStorage.setItem('pos_terminal_name', finalTerminal);
+
+    // Persistir también en disco en el backend local (inmune a apagones o limpieza de caché del navegador)
+    const browserHost = window.location.hostname;
+    const isLocalHost = browserHost === 'localhost' || browserHost === '127.0.0.1';
+    if (isLocalHost) {
+      const localSaveUrl = window.location.port === '5173'
+        ? '/api/local-terminal-config'
+        : `http://${browserHost}:${window.location.port || '5000'}/api/local-terminal-config`;
+      try {
+        await fetch(localSaveUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dbMode,
+            serverIp: dbMode === 'remote' ? targetIP : '',
+            serverPort: targetPort,
+            terminalName: finalTerminal
+          })
+        });
+      } catch (diskErr) {
+        console.warn('No se pudo respaldar configuración LAN en disco local:', diskErr);
+      }
+    }
+
     window.dispatchEvent(new Event('pos_terminal_changed'));
     setTerminalNameState(finalTerminal);
     setShowConfig(false);
     
     console.log('Saved network and terminal config', { dbMode, targetIP, targetPort, finalTerminal });
     showAlert(
-      `Conexión Verificada. Configuración de la estación "${finalTerminal}" guardada correctamente (${dbMode === 'local' ? 'Modo Local' : `${targetIP}:${targetPort}`}).`,
+      `Conexión Verificada. Configuración de la estación "${finalTerminal}" guardada permanentemente (${dbMode === 'local' ? 'Modo Local' : `${targetIP}:${targetPort}`}).`,
       'Conexión Exitosa con Servidor',
       'success'
     );
@@ -899,7 +963,7 @@ export default function LoginTerminal({ onLoginSuccess, systemUsers, companyConf
                   {isTestingConnection ? (
                     <>
                       <div className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-                      <span>PROBANDO CONEXIÓN CON SERVIDAR...</span>
+                      <span>PROBANDO CONEXIÓN CON SERVIDOR...</span>
                     </>
                   ) : (
                     <span>GUARDAR Y RECONECTAR</span>
@@ -1226,9 +1290,17 @@ export default function LoginTerminal({ onLoginSuccess, systemUsers, companyConf
 
               <button
                 type="submit"
-                className="w-full bg-[#08284c] hover:bg-[#061f3b] text-white py-1.5 rounded text-[10px] font-bold font-sans tracking-wide transition-all border border-slate-600"
+                disabled={isTestingConnection}
+                className="w-full bg-[#08284c] hover:bg-[#061f3b] disabled:bg-slate-700 text-white py-1.5 rounded text-[10px] font-bold font-sans tracking-wide transition-all border border-slate-600 flex items-center justify-center gap-2"
               >
-                GUARDAR Y RECONECTAR
+                {isTestingConnection ? (
+                  <>
+                    <div className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+                    <span>PROBANDO CONEXIÓN CON SERVIDOR...</span>
+                  </>
+                ) : (
+                  <span>GUARDAR Y RECONECTAR</span>
+                )}
               </button>
             </form>
           )}

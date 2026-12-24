@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, lazy, Suspense } from 'react';
+import { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import {
   mockUsers,
   mockConfig
@@ -181,6 +181,13 @@ export default function App() {
       const current = localStorage.getItem('pos_terminal_name');
       if (current && current !== terminalName) {
         setTerminalName(current);
+      }
+      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      const savedMode = localStorage.getItem('pos_db_mode') || (isLocal ? 'local' : 'remote');
+      const savedIp = (localStorage.getItem('pos_lan_ip') || '').trim();
+      setDbMode(savedMode);
+      if (savedMode === 'remote') {
+        setLanIP(savedIp || (!isLocal ? window.location.hostname : ''));
       }
     };
     window.addEventListener('pos_terminal_changed', handleTermChange);
@@ -438,8 +445,22 @@ export default function App() {
   const [shiftDevolucionesVes, setShiftDevolucionesVes] = useState<number>(0);
 
   const [bcvRateUSD, setBcvRateUSD] = useState<number>(0);
-  const [lanIP, setLanIP] = useState('192.168.1.100');
-  const [dbMode, setDbMode] = useState('local');
+  const [lanIP, setLanIP] = useState<string>(() => {
+    const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    if (!isLocal) return window.location.hostname;
+    const savedIp = (localStorage.getItem('pos_lan_ip') || '').trim();
+    const savedMode = localStorage.getItem('pos_db_mode') || 'local';
+    if (savedMode === 'remote' && savedIp) return savedIp;
+    return '127.0.0.1';
+  });
+  const [dbMode, setDbMode] = useState<string>(() => {
+    const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    return localStorage.getItem('pos_db_mode') || (isLocal ? 'local' : 'remote');
+  });
+  const [lanConfigHydrated, setLanConfigHydrated] = useState<boolean>(() => {
+    return !(window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+  });
+  const [isBackendSecondaryTerminal, setIsBackendSecondaryTerminal] = useState<boolean>(false);
   const [reprintSale, setReprintSale] = useState<Sale | null>(null);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [sessionNotice, setSessionNotice] = useState<string>('');
@@ -595,7 +616,136 @@ export default function App() {
     safeSetLocalStorage('pos_shift_devoluciones_ves', shiftDevolucionesVes.toString());
   }, [shiftDevolucionesVes]);
 
+  const syncAutoTasaFromCompanyConfig = (cfg: CompanyConfig | null | undefined) => {
+    if (!cfg || !cfg.auto_tasa_mode) return;
+    const nextMode = (cfg.auto_tasa_mode === 'usd' || cfg.auto_tasa_mode === 'eur') ? cfg.auto_tasa_mode : 'off';
+    const nextInterval = cfg.auto_tasa_interval || '10';
+    const nextFixed = cfg.auto_tasa_fixed_time || '17:00';
+    const prevMode = localStorage.getItem('pos_auto_tasa_mode') || 'off';
+    const prevInterval = localStorage.getItem('pos_auto_tasa_interval') || '10';
+    const prevFixed = localStorage.getItem('pos_auto_tasa_fixed_time') || '17:00';
+    localStorage.setItem('pos_auto_tasa_mode', nextMode);
+    localStorage.setItem('pos_auto_tasa_interval', nextInterval);
+    localStorage.setItem('pos_auto_tasa_fixed_time', nextFixed);
+    if (prevMode !== nextMode || prevInterval !== nextInterval || prevFixed !== nextFixed) {
+      window.dispatchEvent(new Event('pos_auto_tasa_config_changed'));
+    }
+  };
+
+  // Restauración automática de configuración LAN desde archivo en disco local (inmune a apagones / limpieza de navegador)
   useEffect(() => {
+    const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    if (!isLocalHost) {
+      setLanConfigHydrated(true);
+      return;
+    }
+
+    let cancelled = false;
+    const localCfgUrl = window.location.port === '5173'
+      ? '/api/local-terminal-config'
+      : `http://${window.location.hostname}:${window.location.port || '5000'}/api/local-terminal-config`;
+
+    const isValidRemoteIp = (ipVal: string | null | undefined) => {
+      const cleaned = (ipVal || '').trim();
+      const lower = cleaned.toLowerCase();
+      return Boolean(cleaned && lower !== '127.0.0.1' && lower !== 'localhost' && lower !== '0.0.0.0');
+    };
+
+    const hydrateLocalLanConfig = async () => {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 3000);
+        const res = await fetch(localCfgUrl, { signal: ctrl.signal });
+        clearTimeout(t);
+        if (res.ok) {
+          const diskCfg = await res.json();
+          if (cancelled) return;
+
+          if (diskCfg?.isSecondaryTerminal) {
+            setIsBackendSecondaryTerminal(true);
+          }
+
+          if (diskCfg?.configured) {
+            if (diskCfg.dbMode === 'remote' && isValidRemoteIp(diskCfg.serverIp)) {
+              const targetIp = String(diskCfg.serverIp).trim();
+              const targetPort = String(diskCfg.serverPort || '5000').trim() || '5000';
+              const targetTerm = String(diskCfg.terminalName || '').trim().toUpperCase();
+
+              const currentMode = localStorage.getItem('pos_db_mode');
+              const currentIp = (localStorage.getItem('pos_lan_ip') || '').trim();
+              const currentPort = (localStorage.getItem('pos_lan_port') || '5000').trim();
+              const currentTerm = (localStorage.getItem('pos_terminal_name') || '').trim();
+
+              if (
+                currentMode !== 'remote' ||
+                !isValidRemoteIp(currentIp) ||
+                currentIp !== targetIp ||
+                currentPort !== targetPort ||
+                (targetTerm && currentTerm !== targetTerm)
+              ) {
+                localStorage.setItem('pos_db_mode', 'remote');
+                localStorage.setItem('pos_lan_ip', targetIp);
+                localStorage.setItem('pos_lan_port', targetPort);
+                if (targetTerm) {
+                  localStorage.setItem('pos_terminal_name', targetTerm);
+                  setTerminalName(targetTerm);
+                }
+                setDbMode('remote');
+                setLanIP(targetIp);
+                window.dispatchEvent(new Event('pos_terminal_changed'));
+                console.log(`[Red LAN] ✅ Configuración remota restaurada desde disco local (${targetTerm || currentTerm} -> ${targetIp}:${targetPort}).`);
+              }
+            } else if (diskCfg.dbMode === 'local') {
+              const targetPort = String(diskCfg.serverPort || '5000').trim() || '5000';
+              const targetTerm = String(diskCfg.terminalName || '').trim().toUpperCase();
+              if (!localStorage.getItem('pos_db_mode')) {
+                localStorage.setItem('pos_db_mode', 'local');
+                setDbMode('local');
+              }
+              if (!localStorage.getItem('pos_lan_port')) {
+                localStorage.setItem('pos_lan_port', targetPort);
+              }
+              if (targetTerm && !localStorage.getItem('pos_terminal_name')) {
+                localStorage.setItem('pos_terminal_name', targetTerm);
+                setTerminalName(targetTerm);
+              }
+            }
+          } else {
+            // Migración automática: si esta PC ya tenía una IP remota válida en localStorage pero aún no en disco, respaldarla
+            const lsMode = localStorage.getItem('pos_db_mode');
+            const lsIp = (localStorage.getItem('pos_lan_ip') || '').trim();
+            const lsPort = (localStorage.getItem('pos_lan_port') || '5000').trim() || '5000';
+            const lsTerm = (localStorage.getItem('pos_terminal_name') || 'CAJA_02').trim().toUpperCase();
+            if (lsMode === 'remote' && isValidRemoteIp(lsIp)) {
+              fetch(localCfgUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  dbMode: 'remote',
+                  serverIp: lsIp,
+                  serverPort: lsPort,
+                  terminalName: lsTerm
+                })
+              }).catch(() => {});
+            }
+          }
+        }
+      } catch (_) {
+        // Si el backend local aún no responde, continuar con localStorage
+      } finally {
+        if (!cancelled) {
+          setLanConfigHydrated(true);
+        }
+      }
+    };
+
+    hydrateLocalLanConfig();
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!lanConfigHydrated) return;
+
     const updateNetworkSettings = async () => {
       const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
       let mode = localStorage.getItem('pos_db_mode');
@@ -604,34 +754,38 @@ export default function App() {
         localStorage.setItem('pos_db_mode', mode);
       }
 
-      let ip = localStorage.getItem('pos_lan_ip');
-
-      if (mode === 'local') {
-        try {
-          const res = await fetch(`${getApiBaseUrl()}/status`);
-          if (res.ok) {
-            const data = await res.json();
-            if (data.localIp) {
-              ip = data.localIp;
-              localStorage.setItem('pos_lan_ip', data.localIp);
-            }
-          }
-        } catch (_) { }
+      if (mode === 'remote') {
+        const savedRemoteIp = (localStorage.getItem('pos_lan_ip') || '').trim();
+        setLanIP(savedRemoteIp || (!isLocalHost ? window.location.hostname : ''));
+        setDbMode('remote');
+        return;
       }
 
-      setLanIP(ip || (mode === 'remote' ? window.location.hostname : '127.0.0.1'));
-      setDbMode(mode);
+      // Modo Local: consultar IP de red de esta PC SOLO para mostrar en pantalla, sin sobrescribir pos_lan_ip en localStorage
+      let displayIp = '127.0.0.1';
+      try {
+        const res = await fetch(`${getApiBaseUrl()}/status`);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.localIp) {
+            displayIp = data.localIp;
+          }
+        }
+      } catch (_) { }
+
+      setLanIP(displayIp);
+      setDbMode('local');
     };
 
     updateNetworkSettings();
     const timer = setInterval(updateNetworkSettings, 10000);
     return () => clearInterval(timer);
-  }, []);
+  }, [lanConfigHydrated, dbMode]);
 
-  const getApiUrl = (path: string) => {
+  const getApiUrl = useCallback((path: string) => {
     const cleanPath = path.startsWith('/api/') ? path.substring(4) : path;
     return `${getApiBaseUrl()}${cleanPath}`;
-  };
+  }, []);
 
   const postApiData = async (path: string, body: any) => {
     try {
@@ -661,11 +815,16 @@ export default function App() {
   } | null>(null);
 
   const fetchLicenseStatus = async () => {
+    if (!lanConfigHydrated) return;
     const query = `/license/status?terminal=${encodeURIComponent(terminalName)}`;
     const primaryUrl = getApiUrl(query);
     const isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    const currentDbMode = localStorage.getItem('pos_db_mode') || (isLocalHost ? 'local' : 'remote');
+
+    // En modo remoto (caja secundaria), consultar EXCLUSIVAMENTE al servidor central configurado.
+    // NUNCA degradar automáticamente pos_db_mode a 'local' si la caja principal está apagada o reiniciando.
     const candidateUrls = [primaryUrl];
-    if (isLocalHost) {
+    if (isLocalHost && currentDbMode !== 'remote') {
       const sameOriginUrl = `/api${query}`;
       const localUrl = `http://127.0.0.1:5000/api${query}`;
       if (!candidateUrls.includes(sameOriginUrl)) candidateUrls.push(sameOriginUrl);
@@ -685,29 +844,28 @@ export default function App() {
         if (res.ok) {
           const data = await res.json();
           setLicenseStatus(data);
-          // Si falló la IP remota guardada en localStorage pero el servidor local respondió OK, auto-restaurar modo local
-          if (i > 0 && isLocalHost && localStorage.getItem('pos_db_mode') === 'remote') {
-            console.warn('⚠️ [Red] IP remota guardada no respondió; restaurando conexión al servidor local automáticamente.');
-            localStorage.setItem('pos_db_mode', 'local');
-            setDbMode('local');
-          }
           return;
         }
       } catch (_) {
-        // Probar siguiente candidato
+        // Probar siguiente candidato si aplica
       }
     }
     console.warn('⚠️ No se pudo consultar el estado de la licencia al servidor.');
   };
 
   useEffect(() => {
+    if (!lanConfigHydrated) return;
     fetchLicenseStatus();
     const interval = setInterval(fetchLicenseStatus, 60000);
     return () => clearInterval(interval);
-  }, [terminalName, lanIP, dbMode]);
+  }, [lanConfigHydrated, terminalName, lanIP, dbMode]);
 
   // High-performance bootstrap: Load business config, users, roles, license and BCV in 1 single fast roundtrip
   useEffect(() => {
+    if (!lanConfigHydrated) return;
+    let cancelled = false;
+    let retryTimer: any = null;
+
     const loadBootstrapData = async () => {
       try {
         const bootRes = await fetch(getApiUrl(`/bootstrap?terminal=${encodeURIComponent(terminalName)}`), {
@@ -715,10 +873,12 @@ export default function App() {
         });
         if (bootRes.ok) {
           const bootData = await bootRes.json();
+          if (cancelled) return;
           if (bootData && bootData.success) {
             if (bootData.companyConfig) {
               setCompanyConfig(bootData.companyConfig);
               localStorage.setItem('pos_biz_info', JSON.stringify(bootData.companyConfig));
+              syncAutoTasaFromCompanyConfig(bootData.companyConfig);
             }
             if (Array.isArray(bootData.users) && bootData.users.length > 0) {
               setUsers(bootData.users);
@@ -733,9 +893,12 @@ export default function App() {
             if (bootData.license) {
               setLicenseStatus(bootData.license);
             }
-            if (bootData.localIp) {
+            if (bootData.isSecondaryTerminal) {
+              setIsBackendSecondaryTerminal(true);
+            }
+            // Solo actualizar display IP en modo local; NUNCA sobrescribir pos_lan_ip del servidor remoto en localStorage
+            if (bootData.localIp && localStorage.getItem('pos_db_mode') !== 'remote') {
               setLanIP(bootData.localIp);
-              localStorage.setItem('pos_lan_ip', bootData.localIp);
             }
             return;
           }
@@ -743,21 +906,26 @@ export default function App() {
       } catch (_) { }
 
       // Fallback a endpoints individuales en caso de servidores antiguos
+      let fallbackOk = false;
       try {
         const [configRes, usersRes, bcvRes] = await Promise.all([
           fetch(getApiUrl('/config')).catch(() => null),
           fetch(getApiUrl('/users')).catch(() => null),
           fetch(getApiUrl('/bcv')).catch(() => null)
         ]);
+        if (cancelled) return;
 
         if (configRes && configRes.ok) {
           const configData = await configRes.json();
           setCompanyConfig(configData);
           localStorage.setItem('pos_biz_info', JSON.stringify(configData));
+          syncAutoTasaFromCompanyConfig(configData);
+          fallbackOk = true;
         }
         if (usersRes && usersRes.ok) {
           const usersData = await usersRes.json();
           setUsers(usersData);
+          fallbackOk = true;
         }
         if (bcvRes && bcvRes.ok) {
           const bcvData = await bcvRes.json();
@@ -772,9 +940,22 @@ export default function App() {
       } catch (err) {
         console.warn('⚠️ No se pudo completar la carga inicial de datos.');
       }
+
+      // Si el servidor central aún estaba arrancando (ej: caja secundaria encendida primero), reintentar automáticamente
+      if (!fallbackOk && !cancelled && !currentUserRef.current) {
+        retryTimer = setTimeout(() => {
+          if (!cancelled && !currentUserRef.current) {
+            loadBootstrapData();
+          }
+        }, 8000);
+      }
     };
     loadBootstrapData();
-  }, [lanIP, dbMode, terminalName]);
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, [lanConfigHydrated, lanIP, dbMode, terminalName]);
 
   // Update browser favicon dynamically when company logo_url changes
   useEffect(() => {
@@ -1068,7 +1249,7 @@ export default function App() {
           abonos_sig: String(abonosSig),
           config_name: companyConfigRef.current?.nombre_comercio || '',
           config_rif: companyConfigRef.current?.rif || '',
-          config_sig: `${companyConfigRef.current?.nombre_comercio || ''}_${companyConfigRef.current?.rif || ''}_${companyConfigRef.current?.tamano_foto_buscador_pos || 'mediana'}_${companyConfigRef.current?.mostrar_fotos_en_buscador_pos !== false}_${companyConfigRef.current?.limite_productos_buscador_pos || 5}`,
+          config_sig: `${companyConfigRef.current?.nombre_comercio || ''}_${companyConfigRef.current?.rif || ''}_${companyConfigRef.current?.tamano_foto_buscador_pos || 'mediana'}_${companyConfigRef.current?.mostrar_fotos_en_buscador_pos !== false}_${companyConfigRef.current?.limite_productos_buscador_pos || 5}_${companyConfigRef.current?.auto_tasa_mode || 'off'}_${companyConfigRef.current?.auto_tasa_interval || '10'}_${companyConfigRef.current?.auto_tasa_fixed_time || '17:00'}`,
           terminal: myTerminal,
           usuario: user ? (user.nombre || user.usuario) : '',
           usuario_id: user ? String(user.id) : '',
@@ -1102,6 +1283,7 @@ export default function App() {
           console.log('[Sync] Configuración de empresa actualizada desde el servidor central.');
           setCompanyConfig(data.config);
           safeSetLocalStorage('pos_biz_info', JSON.stringify(data.config));
+          syncAutoTasaFromCompanyConfig(data.config);
         }
 
         // 2. New sales from other terminals
@@ -1543,26 +1725,72 @@ export default function App() {
     return false;
   };
 
-  // Engine de sincronización y validación automática de tasa BCV parametrizable (solo corre en el servidor)
+  const isLocalHostOrigin = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  const isCentralServer = isLocalHostOrigin && dbMode !== 'remote' && !isBackendSecondaryTerminal;
+
+  const handleSaveAutoTasaConfig = async (partial: { mode?: 'off' | 'usd' | 'eur'; interval?: string; fixedTime?: string }) => {
+    const currentMode = companyConfigRef.current?.auto_tasa_mode
+      ?? ((localStorage.getItem('pos_auto_tasa_mode') as 'off' | 'usd' | 'eur') || 'off');
+    const currentInterval = companyConfigRef.current?.auto_tasa_interval
+      ?? (localStorage.getItem('pos_auto_tasa_interval') || '10');
+    const currentFixed = companyConfigRef.current?.auto_tasa_fixed_time
+      ?? (localStorage.getItem('pos_auto_tasa_fixed_time') || '17:00');
+
+    const nextMode: 'off' | 'usd' | 'eur' = partial.mode ?? currentMode;
+    const nextInterval = partial.interval ?? currentInterval;
+    const nextFixed = partial.fixedTime ?? currentFixed;
+
+    localStorage.setItem('pos_auto_tasa_mode', nextMode);
+    localStorage.setItem('pos_auto_tasa_interval', nextInterval);
+    localStorage.setItem('pos_auto_tasa_fixed_time', nextFixed);
+
+    const updatedConfig: CompanyConfig = {
+      ...companyConfigRef.current,
+      auto_tasa_mode: nextMode,
+      auto_tasa_interval: nextInterval,
+      auto_tasa_fixed_time: nextFixed
+    };
+    companyConfigRef.current = updatedConfig;
+    setCompanyConfig(updatedConfig);
+    safeSetLocalStorage('pos_biz_info', JSON.stringify(updatedConfig));
+    window.dispatchEvent(new Event('pos_auto_tasa_config_changed'));
+
+    try {
+      await postApiData('/tasas/auto-config', {
+        mode: nextMode,
+        interval: nextInterval,
+        fixedTime: nextFixed
+      });
+    } catch (err) {
+      console.warn('No se pudo persistir configuración Auto BCV en servidor central:', err);
+    }
+  };
+
+  // Engine de sincronización y validación automática de tasa BCV parametrizable (EXCLUSIVO del servidor central)
   useEffect(() => {
-    if (!currentUser) return;
-    const isServerMachine = terminalName === 'CAJA_01' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-    if (!isServerMachine) {
-      // Las cajas secundarias reciben la tasa pasivamente del servidor central sin saturar la red
+    if (!currentUser || !isCentralServer) {
+      // Las cajas secundarias (dbMode === 'remote' o acceso LAN/móvil) NUNCA ejecutan Auto BCV: reciben la tasa pasivamente
       return;
     }
 
     let timer: any = null;
+    let isCancelled = false;
 
-    const syncAutoBcvRate = async (isForced = false) => {
-      const autoMode = (localStorage.getItem('pos_auto_tasa_mode') as 'off' | 'usd' | 'eur') || 'off';
+    const getEffectiveAutoConfig = () => {
+      const cfg = companyConfigRef.current;
+      const rawMode = cfg?.auto_tasa_mode ?? localStorage.getItem('pos_auto_tasa_mode') ?? 'off';
+      const mode: 'off' | 'usd' | 'eur' = (rawMode === 'usd' || rawMode === 'eur') ? rawMode : 'off';
+      const interval = cfg?.auto_tasa_interval ?? localStorage.getItem('pos_auto_tasa_interval') ?? '10';
+      const fixedTime = cfg?.auto_tasa_fixed_time ?? localStorage.getItem('pos_auto_tasa_fixed_time') ?? '17:00';
+      return { mode, interval, fixedTime };
+    };
+
+    const syncAutoBcvRate = async () => {
+      const { mode: autoMode, interval: intervalType, fixedTime } = getEffectiveAutoConfig();
       if (autoMode === 'off') return;
 
-      const intervalType = localStorage.getItem('pos_auto_tasa_interval') || '10';
-      const fixedTime = localStorage.getItem('pos_auto_tasa_fixed_time') || '17:00';
-
-      // Si es hora fija, verificar si coincide con la hora actual (a menos que sea forzado por cambio de config)
-      if (intervalType === 'fixed' && !isForced) {
+      // Si es hora fija, verificar si coincide con la hora actual
+      if (intervalType === 'fixed') {
         const now = new Date();
         const currentHM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
         const todayKey = `pos_fixed_tasa_done_${now.toISOString().substring(0, 10)}`;
@@ -1579,6 +1807,13 @@ export default function App() {
         if (!res.ok) throw new Error('Respuesta HTTP no exitosa al consultar BCV');
         const bcvData = await res.json();
         if (!bcvData) throw new Error('Respuesta vacía del servicio BCV');
+
+        // Doble verificación anti-carrera: si el usuario cambió a Manual mientras se consultaba el BCV, abortar
+        if (isCancelled) return;
+        const liveAfterFetch = getEffectiveAutoConfig();
+        if (liveAfterFetch.mode === 'off' || liveAfterFetch.mode !== autoMode) {
+          return;
+        }
 
         const rawValStr = autoMode === 'eur' ? bcvData.eur : bcvData.usd;
         if (!rawValStr) throw new Error('Tasa no encontrada en respuesta BCV');
@@ -1601,8 +1836,9 @@ export default function App() {
 
         const targetRate = Math.round(cleanedVal * 100) / 100;
 
-        // Comprobación contra la tasa de cobro activa actualmente
-        const latestHistory = tasaHistory.length > 0 ? tasaHistory[tasaHistory.length - 1] : null;
+        // Comprobación contra la tasa activa usando ref siempre actualizado (sin re-disparar el efecto en cada cambio)
+        const latestList = tasaHistoryRef.current || [];
+        const latestHistory = latestList.length > 0 ? latestList[latestList.length - 1] : null;
         const currentCobro = latestHistory ? latestHistory.tasa_cobro : 0;
 
         if (Math.abs(currentCobro - targetRate) >= 0.01) {
@@ -1618,39 +1854,42 @@ export default function App() {
         }
       } catch (err: any) {
         // En caso de fallo de red o caída de la API del BCV, el sistema mantiene intacta la última tasa establecida (Resguardo Offline)
-        console.warn(`[Auto BCV Resguardo Offline] Sin conexión a Internet o API BCV no disponible. Operación continúa normalmente con la última tasa activa (${tasaDia} Bs).`);
+        const fallbackList = tasaHistoryRef.current || [];
+        const fallbackRate = fallbackList.length > 0 ? fallbackList[fallbackList.length - 1].tasa_cobro : 0;
+        console.warn(`[Auto BCV Resguardo Offline] Sin conexión a Internet o API BCV no disponible. Operación continúa normalmente con la última tasa activa (${fallbackRate} Bs).`);
       }
     };
 
     const setupTimer = () => {
-      if (timer) clearInterval(timer);
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
 
-      const autoMode = (localStorage.getItem('pos_auto_tasa_mode') as 'off' | 'usd' | 'eur') || 'off';
+      const { mode: autoMode, interval: intervalVal } = getEffectiveAutoConfig();
       if (autoMode === 'off') return;
 
-      const intervalVal = localStorage.getItem('pos_auto_tasa_interval') || '10';
       const intervalMs = intervalVal === 'fixed'
         ? 60 * 1000 // Si es hora fija, revisar cada 1 minuto si ya es la hora
         : (parseInt(intervalVal, 10) || 10) * 60 * 1000;
 
-      timer = setInterval(() => syncAutoBcvRate(false), intervalMs);
+      timer = setInterval(() => syncAutoBcvRate(), intervalMs);
     };
 
-    // Ejecutar inmediatamente al inicio
-    syncAutoBcvRate(true);
+    // Configurar el temporizador según el modo actual (en modo Manual no se inicia ningún temporizador ni se modifica la tasa)
     setupTimer();
 
     const onConfigChanged = () => {
-      syncAutoBcvRate(true);
       setupTimer();
     };
     window.addEventListener('pos_auto_tasa_config_changed', onConfigChanged);
 
     return () => {
+      isCancelled = true;
       if (timer) clearInterval(timer);
       window.removeEventListener('pos_auto_tasa_config_changed', onConfigChanged);
     };
-  }, [currentUser?.id, tasaHistory.length]);
+  }, [currentUser?.id, isCentralServer]);
 
   const handleClearTasaHistory = async () => {
     try {
@@ -3945,7 +4184,11 @@ export default function App() {
                 tasaVuelto={tasaVuelto}
                 tasaHistory={tasaHistory}
                 currentUser={currentUser}
-                isServer={terminalName === 'CAJA_01' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'}
+                isServer={isCentralServer}
+                autoTasaMode={companyConfig?.auto_tasa_mode}
+                autoTasaInterval={companyConfig?.auto_tasa_interval}
+                autoTasaFixedTime={companyConfig?.auto_tasa_fixed_time}
+                onSaveAutoTasaConfig={handleSaveAutoTasaConfig}
                 getApiUrl={getApiUrl}
                 onUpdateTasa={handleUpdateTasa}
                 onClearHistory={handleClearTasaHistory}

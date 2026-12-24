@@ -577,6 +577,7 @@ async function runSchemaMigrationsOnClient(client) {
     ALTER TABLE IF EXISTS Configuracion_Empresa ADD COLUMN IF NOT EXISTS limite_productos_buscador_pos INT DEFAULT 5;
     ALTER TABLE IF EXISTS Configuracion_Empresa ADD COLUMN IF NOT EXISTS biometrico_config TEXT;
     ALTER TABLE IF EXISTS Configuracion_Empresa ADD COLUMN IF NOT EXISTS cashea_config TEXT;
+    ALTER TABLE IF EXISTS Configuracion_Empresa ADD COLUMN IF NOT EXISTS auto_tasa_config TEXT;
     -- Ampliar precisión monetaria a NUMERIC(18, 2) para evitar desbordamiento de campo numeric en Bs o totales altos
     DO $$
     DECLARE
@@ -1203,6 +1204,87 @@ export function writeJsonFile(filename, data) {
   }
 }
 
+export function writeJsonFileAtomic(filename, data) {
+  const filePath = getJsonPath(filename);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const serialized = JSON.stringify(data, null, 2);
+    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch (_) {
+      // Windows fallback when destination is briefly locked by AV/indexer
+      fs.writeFileSync(filePath, serialized, 'utf8');
+      try { fs.unlinkSync(tmpPath); } catch (_u) {}
+    }
+    return true;
+  } catch (err) {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (_u) {}
+    console.error(`Error al escribir atómicamente archivo JSON ${filename}:`, err);
+    return false;
+  }
+}
+
+const DEFAULT_AUTO_TASA_CONFIG = {
+  mode: 'off',
+  interval: '10',
+  fixedTime: '17:00'
+};
+
+function normalizeAutoTasaConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawMode = String(src.mode ?? src.auto_tasa_mode ?? 'off').toLowerCase().trim();
+  const mode = (rawMode === 'usd' || rawMode === 'eur') ? rawMode : 'off';
+  const rawInterval = String(src.interval ?? src.auto_tasa_interval ?? '10').trim();
+  const validIntervals = ['10', '15', '20', '30', '60', '120', 'fixed'];
+  const interval = validIntervals.includes(rawInterval) ? rawInterval : '10';
+  const rawFixed = String(src.fixedTime ?? src.auto_tasa_fixed_time ?? '17:00').trim();
+  const fixedTime = /^\d{2}:\d{2}$/.test(rawFixed) ? rawFixed : '17:00';
+  return { mode, interval, fixedTime };
+}
+
+export async function getAutoTasaConfigDb() {
+  const jsonFallback = normalizeAutoTasaConfig(readJsonFile('auto_tasa_config.json', DEFAULT_AUTO_TASA_CONFIG));
+  if (usePostgres) {
+    try {
+      const res = await pool.query('SELECT auto_tasa_config FROM Configuracion_Empresa ORDER BY id DESC LIMIT 1');
+      if (res.rowCount > 0 && res.rows[0].auto_tasa_config) {
+        const parsed = typeof res.rows[0].auto_tasa_config === 'string'
+          ? JSON.parse(res.rows[0].auto_tasa_config)
+          : res.rows[0].auto_tasa_config;
+        return normalizeAutoTasaConfig(parsed);
+      }
+    } catch (err) {
+      console.error('Error en getAutoTasaConfigDb (Postgres):', err.message);
+    }
+  }
+  return jsonFallback;
+}
+
+export async function saveAutoTasaConfigDb(cfg) {
+  const normalized = normalizeAutoTasaConfig(cfg);
+  writeJsonFileAtomic('auto_tasa_config.json', normalized);
+  invalidateCompanyConfigCache();
+  if (usePostgres) {
+    try {
+      const existing = await pool.query('SELECT id FROM Configuracion_Empresa ORDER BY id DESC LIMIT 1');
+      if (existing.rowCount > 0) {
+        await pool.query(
+          'UPDATE Configuracion_Empresa SET auto_tasa_config = $1 WHERE id = $2',
+          [JSON.stringify(normalized), existing.rows[0].id]
+        );
+      }
+    } catch (err) {
+      console.error('Error en saveAutoTasaConfigDb (Postgres):', err.message);
+    }
+  }
+  return normalized;
+}
+
 // In-memory cache for company config to prevent redundant DB roundtrips on checkout
 let _cachedCompanyConfig = null;
 let _cachedCompanyConfigTimestamp = 0;
@@ -1218,6 +1300,7 @@ export async function getCompanyConfig() {
   if (_cachedCompanyConfig && (now - _cachedCompanyConfigTimestamp < 30000)) {
     return _cachedCompanyConfig;
   }
+  const autoTasaJson = normalizeAutoTasaConfig(readJsonFile('auto_tasa_config.json', DEFAULT_AUTO_TASA_CONFIG));
   if (usePostgres) {
     try {
       const res = await pool.query('SELECT * FROM Configuracion_Empresa ORDER BY id DESC LIMIT 1');
@@ -1227,6 +1310,13 @@ export async function getCompanyConfig() {
         if (row.biometrico_config) {
           try {
             bioCfg = typeof row.biometrico_config === 'string' ? JSON.parse(row.biometrico_config) : row.biometrico_config;
+          } catch (_) { }
+        }
+        let autoTasaCfg = autoTasaJson;
+        if (row.auto_tasa_config) {
+          try {
+            const parsedAuto = typeof row.auto_tasa_config === 'string' ? JSON.parse(row.auto_tasa_config) : row.auto_tasa_config;
+            autoTasaCfg = normalizeAutoTasaConfig(parsedAuto);
           } catch (_) { }
         }
         _cachedCompanyConfig = {
@@ -1250,7 +1340,10 @@ export async function getCompanyConfig() {
           porcentajeRetencionIvaDefault: parseInt(row.porcentaje_retencion_iva_default, 10) || 75,
           imprentaApiUrl: row.imprenta_api_url || '',
           imprentaApiToken: row.imprenta_api_token || '',
-          ultimoNroControl: row.ultimo_nro_control || '00-00000001'
+          ultimoNroControl: row.ultimo_nro_control || '00-00000001',
+          auto_tasa_mode: autoTasaCfg.mode,
+          auto_tasa_interval: autoTasaCfg.interval,
+          auto_tasa_fixed_time: autoTasaCfg.fixedTime
         };
         _cachedCompanyConfigTimestamp = now;
         return _cachedCompanyConfig;
@@ -1261,7 +1354,12 @@ export async function getCompanyConfig() {
   }
   const c = readJsonFile('config.json', null);
   if (!c) {
-    return { ...mockConfig };
+    return {
+      ...mockConfig,
+      auto_tasa_mode: autoTasaJson.mode,
+      auto_tasa_interval: autoTasaJson.interval,
+      auto_tasa_fixed_time: autoTasaJson.fixedTime
+    };
   }
   _cachedCompanyConfig = {
     rif: c.rif ?? '',
@@ -1279,7 +1377,10 @@ export async function getCompanyConfig() {
     limite_productos_buscador_pos: parseInt(c.limite_productos_buscador_pos, 10) || 5,
     logo_url: c.logo_url || '',
     moneda_ticket_default: c.moneda_ticket_default || 'USD',
-    biometrico: c.biometrico || null
+    biometrico: c.biometrico || null,
+    auto_tasa_mode: autoTasaJson.mode,
+    auto_tasa_interval: autoTasaJson.interval,
+    auto_tasa_fixed_time: autoTasaJson.fixedTime
   };
   _cachedCompanyConfigTimestamp = now;
   return _cachedCompanyConfig;

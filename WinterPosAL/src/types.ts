@@ -232,6 +232,9 @@ export interface CompanyConfig {
   imprentaApiToken?: string;
   ultimoNroControl?: string;
   biometrico?: BiometricConfig;
+  auto_tasa_mode?: 'off' | 'usd' | 'eur';
+  auto_tasa_interval?: string;
+  auto_tasa_fixed_time?: string;
 }
 
 export interface CompanyDocument {

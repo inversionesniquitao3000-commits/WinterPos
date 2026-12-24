@@ -217,10 +217,8 @@ export default function MobileTasaModal({
         console.warn(`Respuesta POST /api/tasas HTTP ${res.status}`);
       }
 
-      // Persist chosen currency for app and background sync
+      // Persist chosen currency reference for mobile UI only (do NOT hijack global pos_auto_tasa_mode)
       localStorage.setItem('pos_mobile_tasa_currency', moneda);
-      localStorage.setItem('pos_auto_tasa_mode', moneda);
-      window.dispatchEvent(new Event('pos_auto_tasa_config_changed'));
 
       onRateUpdated(cobroNum, vueltoNum, moneda);
       onClose();

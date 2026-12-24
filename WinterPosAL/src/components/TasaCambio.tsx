@@ -9,12 +9,29 @@ interface TasaCambioProps {
   tasaHistory: TasaHistoryItem[];
   currentUser: User;
   isServer?: boolean;
+  autoTasaMode?: 'off' | 'usd' | 'eur';
+  autoTasaInterval?: string;
+  autoTasaFixedTime?: string;
+  onSaveAutoTasaConfig?: (partial: { mode?: 'off' | 'usd' | 'eur'; interval?: string; fixedTime?: string }) => Promise<void> | void;
   getApiUrl?: (path: string) => string;
   onUpdateTasa: (newDia: number, newVuelto: number, userOverrideLabel?: string) => Promise<any> | void;
   onClearHistory?: () => Promise<void>;
 }
 
-export default function TasaCambio({ tasaDia, tasaVuelto, tasaHistory, currentUser, isServer = true, getApiUrl, onUpdateTasa, onClearHistory }: TasaCambioProps) {
+export default function TasaCambio({
+  tasaDia,
+  tasaVuelto,
+  tasaHistory,
+  currentUser,
+  isServer = true,
+  autoTasaMode,
+  autoTasaInterval,
+  autoTasaFixedTime,
+  onSaveAutoTasaConfig,
+  getApiUrl,
+  onUpdateTasa,
+  onClearHistory
+}: TasaCambioProps) {
   const { showAlert, showConfirm } = useDialog();
   const [inputDia, setInputDia] = useState(tasaDia > 0 ? tasaDia.toString() : '');
   const [inputVuelto, setInputVuelto] = useState(tasaVuelto > 0 ? tasaVuelto.toString() : '');
@@ -25,18 +42,33 @@ export default function TasaCambio({ tasaDia, tasaVuelto, tasaHistory, currentUs
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
-  // Auto BCV Mode State ('off' | 'usd' | 'eur')
+  // Auto BCV Mode State ('off' | 'usd' | 'eur') sincronizado con el servidor central
   const [autoMode, setAutoMode] = useState<'off' | 'usd' | 'eur'>(() => {
+    if (autoTasaMode === 'off' || autoTasaMode === 'usd' || autoTasaMode === 'eur') return autoTasaMode;
     return (localStorage.getItem('pos_auto_tasa_mode') as 'off' | 'usd' | 'eur') || 'off';
   });
 
   // Auto BCV Interval / Fixed Time Settings
   const [autoInterval, setAutoInterval] = useState<string>(() => {
-    return localStorage.getItem('pos_auto_tasa_interval') || '10';
+    return autoTasaInterval || localStorage.getItem('pos_auto_tasa_interval') || '10';
   });
   const [autoFixedTime, setAutoFixedTime] = useState<string>(() => {
-    return localStorage.getItem('pos_auto_tasa_fixed_time') || '17:00';
+    return autoTasaFixedTime || localStorage.getItem('pos_auto_tasa_fixed_time') || '17:00';
   });
+
+  useEffect(() => {
+    if (autoTasaMode === 'off' || autoTasaMode === 'usd' || autoTasaMode === 'eur') {
+      setAutoMode(autoTasaMode);
+    }
+  }, [autoTasaMode]);
+
+  useEffect(() => {
+    if (autoTasaInterval) setAutoInterval(autoTasaInterval);
+  }, [autoTasaInterval]);
+
+  useEffect(() => {
+    if (autoTasaFixedTime) setAutoFixedTime(autoTasaFixedTime);
+  }, [autoTasaFixedTime]);
 
   const isAdmin = Boolean(
     currentUser && (
@@ -48,27 +80,42 @@ export default function TasaCambio({ tasaDia, tasaVuelto, tasaHistory, currentUs
     )
   );
 
-  const handleUpdateInterval = (val: string) => {
+  const persistAutoConfig = async (partial: { mode?: 'off' | 'usd' | 'eur'; interval?: string; fixedTime?: string }) => {
+    if (onSaveAutoTasaConfig) {
+      await onSaveAutoTasaConfig(partial);
+    } else {
+      if (partial.mode) localStorage.setItem('pos_auto_tasa_mode', partial.mode);
+      if (partial.interval) localStorage.setItem('pos_auto_tasa_interval', partial.interval);
+      if (partial.fixedTime) localStorage.setItem('pos_auto_tasa_fixed_time', partial.fixedTime);
+      window.dispatchEvent(new Event('pos_auto_tasa_config_changed'));
+    }
+  };
+
+  const handleUpdateInterval = async (val: string) => {
+    if (!isServer) return;
     setAutoInterval(val);
-    localStorage.setItem('pos_auto_tasa_interval', val);
-    window.dispatchEvent(new Event('pos_auto_tasa_config_changed'));
+    await persistAutoConfig({ interval: val });
     setSuccessMsg(`Frecuencia de sincronización automática cambiada a: ${val === 'fixed' ? 'Hora fija' : `Cada ${val} minutos`}`);
   };
 
-  const handleUpdateFixedTime = (val: string) => {
+  const handleUpdateFixedTime = async (val: string) => {
+    if (!isServer) return;
     setAutoFixedTime(val);
-    localStorage.setItem('pos_auto_tasa_fixed_time', val);
-    window.dispatchEvent(new Event('pos_auto_tasa_config_changed'));
+    await persistAutoConfig({ fixedTime: val });
     setSuccessMsg(`Hora de sincronización diaria fijada a las: ${val}`);
   };
 
-  const handleSelectAutoMode = (mode: 'off' | 'usd' | 'eur') => {
+  const handleSelectAutoMode = async (mode: 'off' | 'usd' | 'eur') => {
+    if (!isServer) {
+      showAlert('El modo de sincronización de tasa solo puede cambiarse desde la caja principal (Servidor Central).', 'Control Centralizado de Tasa', 'info');
+      return;
+    }
+
     setAutoMode(mode);
-    localStorage.setItem('pos_auto_tasa_mode', mode);
-    window.dispatchEvent(new Event('pos_auto_tasa_config_changed'));
+    await persistAutoConfig({ mode });
 
     if (mode === 'off') {
-      showAlert('Modo Manual Activado. Ahora puede registrar las tasas de cobro y vuelto manualmente.', 'Modo Manual', 'info');
+      showAlert('Modo Manual Activado. Las tasas de cobro y vuelto que fije permanecerán sin cambios automáticos en todas las cajas.', 'Modo Manual', 'info');
       return;
     }
 
@@ -101,7 +148,7 @@ export default function TasaCambio({ tasaDia, tasaVuelto, tasaHistory, currentUs
     }
   };
 
-  // BCV State
+  // BCV State (Solo consulta informativa de Referencia Oficial BCV; nunca sobrescribe tasas en modo Manual)
   const [bcvRates, setBcvRates] = useState<{ usd: string; eur: string; fechaValor: string }>({ usd: '', eur: '', fechaValor: '' });
   const [bcvLoading, setBcvLoading] = useState(false);
   const [bcvError, setBcvError] = useState('');
@@ -120,19 +167,6 @@ export default function TasaCambio({ tasaDia, tasaVuelto, tasaHistory, currentUs
             eur: data.eur || '',
             fechaValor: data.fechaValor || ''
           });
-
-          // Si el modo automático está activo, verificar si la tasa cambió y sincronizarla
-          const currentAutoMode = (localStorage.getItem('pos_auto_tasa_mode') as 'off' | 'usd' | 'eur') || 'off';
-          if (currentAutoMode !== 'off') {
-            const raw = currentAutoMode === 'eur' ? data.eur : data.usd;
-            const parsed = parseBcvVal(raw);
-            if (parsed > 0 && Math.abs(tasaDia - parsed) >= 0.01) {
-              const targetStr = parsed.toFixed(2);
-              setInputDia(targetStr);
-              setInputVuelto(targetStr);
-              onUpdateTasa(parsed, parsed, currentAutoMode === 'eur' ? 'SISTEMA (Auto BCV €)' : 'SISTEMA (Auto BCV $)');
-            }
-          }
         } else {
           setBcvError('No se recibió respuesta válida.');
         }
@@ -406,9 +440,18 @@ export default function TasaCambio({ tasaDia, tasaVuelto, tasaHistory, currentUs
     }
 
     try {
+      const wasAuto = autoMode !== 'off';
+      if (wasAuto || autoTasaMode !== 'off') {
+        setAutoMode('off');
+        await persistAutoConfig({ mode: 'off' });
+      }
       const res = await onUpdateTasa(valDia, valVuelto);
       if (res !== false) {
-        setSuccessMsg('Tasas de cambio actualizadas exitosamente en el sistema.');
+        setSuccessMsg(
+          wasAuto
+            ? 'Tasas de cambio fijadas manualmente (Modo Manual activado para evitar sobrescritura automática).'
+            : 'Tasas de cambio actualizadas exitosamente en modo Manual.'
+        );
       } else {
         setErrorMsg('No se pudo guardar la tasa de cambio en la base de datos central. Verifique la conexión.');
       }

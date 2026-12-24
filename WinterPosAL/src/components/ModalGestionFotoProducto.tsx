@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Image as ImageIcon,
   Maximize2,
@@ -43,6 +43,12 @@ export default function ModalGestionFotoProducto({
 
   const [target, setTarget] = useState<PhotoTarget>('principal');
 
+  const getApiUrlRef = useRef(getApiUrl);
+  getApiUrlRef.current = getApiUrl;
+  const productRef = useRef(product);
+  productRef.current = product;
+  const searchSeqRef = useRef(0);
+
   const getUrlForTarget = useCallback((p: Product, t: PhotoTarget) => {
     if (t === 'mayor') return p.imagen_mayor_url || '';
     if (t === 'bulto') return p.imagen_bulto_url || '';
@@ -83,6 +89,7 @@ export default function ModalGestionFotoProducto({
   }, [statusMessage]);
 
   const fetchCandidates = useCallback(async (queryText: string, activeCurrUrl: string) => {
+    const seq = ++searchSeqRef.current;
     const cleanQ = queryText.trim();
     const initial: ImageCandidate[] = [];
     if (activeCurrUrl) {
@@ -104,16 +111,18 @@ export default function ModalGestionFotoProducto({
     setCandidates(initial);
 
     try {
-      const res = await fetch(getApiUrl('/ai/search-candidates'), {
+      const latestProd = productRef.current;
+      const res = await fetch(getApiUrlRef.current('/ai/search-candidates'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           description: cleanQ,
-          category: product.category || '',
-          barcode: product.barcode || ''
+          category: latestProd.category || '',
+          barcode: latestProd.barcode || ''
         })
       });
       const data = await res.json();
+      if (seq !== searchSeqRef.current) return; // Descartar respuestas atrasadas de búsquedas anteriores
       if (data.success && Array.isArray(data.candidates)) {
         const seen = new Set<string>(initial.map(c => c.url));
         const merged: ImageCandidate[] = [...initial];
@@ -129,20 +138,25 @@ export default function ModalGestionFotoProducto({
     } catch (_) {
       // Silenciar fallo de red; el usuario puede usar IA o subida local
     } finally {
-      setIsLoadingCandidates(false);
+      if (seq === searchSeqRef.current) {
+        setIsLoadingCandidates(false);
+      }
     }
-  }, [getApiUrl, product.barcode, product.category]);
+  }, []);
 
-  // Cargar propuestas automáticamente al abrir o cambiar de presentación
+  // Cargar propuestas SOLO al abrir otro producto o cambiar de presentación (Principal/Mayor/Bulto),
+  // nunca cuando el componente padre re-renderiza por sincronización en segundo plano.
   useEffect(() => {
-    const curr = getUrlForTarget(product, target);
-    const q = buildQueryForTarget(product, target);
+    const p = productRef.current;
+    const curr = getUrlForTarget(p, target);
+    const q = buildQueryForTarget(p, target);
     setCurrentUrl(curr);
     setPreviewUrl(curr);
     setUrlInput(curr);
     setSearchQuery(q);
     fetchCandidates(q, curr);
-  }, [product.id, target, buildQueryForTarget, fetchCandidates, getUrlForTarget]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [product.id, target]);
 
   const buildUpdatedProduct = (newUrl: string): Product => {
     if (target === 'mayor') return { ...product, imagen_mayor_url: newUrl };

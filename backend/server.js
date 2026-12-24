@@ -12,7 +12,7 @@ import {
   updateClient, deleteClient, getAbonos, deleteProduct, updateProduct, saveProductsBulk, saveClientsBulk,
   saveUser, updateUser, deleteUser, getRoles, saveRole, updateRole, deleteRole, wipeDatabase, backupDatabase, restoreDatabase,
   restoreCierresToPostgres, restoreSalesToPostgres, restoreAbonosToPostgres, restoreTasasToPostgres, syncJsonBackupsToPostgresIfEmpty,
-  readJsonFile, writeJsonFile,
+  readJsonFile, writeJsonFile, writeJsonFileAtomic, getAutoTasaConfigDb, saveAutoTasaConfigDb,
   getMasterPass, saveMasterPass, verifyMasterPass, getAccionistas, saveAccionista, deleteAccionista, getInversiones, saveInversion, deleteInversion,
   getGastosOperativos, saveGastoOperativo, deleteGastoOperativo,
   getProveedores, saveProveedor, deleteProveedor,
@@ -90,14 +90,20 @@ import zlib from 'zlib';
 import net from 'net';
 import { execSync, execFile, execFileSync } from 'child_process';
 
-const isSecondaryTerminal = (process.env.DB_HOST && process.env.DB_HOST !== 'localhost' && process.env.DB_HOST !== '127.0.0.1') || process.env.IS_SECONDARY_TERMINAL === 'true';
-const centralServerHost = (process.env.DB_HOST && process.env.DB_HOST !== 'localhost' && process.env.DB_HOST !== '127.0.0.1') 
-  ? process.env.DB_HOST 
-  : (process.env.CENTRAL_SERVER_HOST || null);
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+dotenv.config();
+if (!process.env.DB_HOST && fs.existsSync(path.join(__dirname, '.env'))) {
+  dotenv.config({ path: path.join(__dirname, '.env') });
+}
+
+const isSecondaryTerminal = (process.env.DB_HOST && process.env.DB_HOST !== 'localhost' && process.env.DB_HOST !== '127.0.0.1') || process.env.IS_SECONDARY_TERMINAL === 'true';
+const centralServerHost = (process.env.DB_HOST && process.env.DB_HOST !== 'localhost' && process.env.DB_HOST !== '127.0.0.1')
+  ? process.env.DB_HOST
+  : (process.env.CENTRAL_SERVER_HOST || null);
 
 function extractDatesFromPdfBuffer(buf) {
   let detectedVencimiento = null;
@@ -188,8 +194,6 @@ export function getLocalIpAddress() {
   candidates.sort((a, b) => a.priority - b.priority);
   return candidates.length > 0 ? candidates[0].address : '127.0.0.1';
 }
-
-dotenv.config();
 
 // Global crash guards for asynchronous library errors (e.g. WhatsApp LocalAuth EBUSY)
 process.on('uncaughtException', (err) => {
@@ -792,6 +796,7 @@ app.use((req, res, next) => {
     req.path.startsWith('/api/conciliacion') ||
     req.path === '/api/status' ||
     req.path === '/api/health' ||
+    req.path === '/api/local-terminal-config' ||
     !req.path.startsWith('/api/')
   ) {
     return next();
@@ -873,6 +878,82 @@ app.get('/api/status', (req, res) => {
     localIp: getLocalIpAddress(),
     ...dbHealth
   });
+});
+
+// Persistencia en disco de configuración LAN local de esta terminal (inmune a apagones / limpieza de navegador)
+app.get('/api/local-terminal-config', (req, res) => {
+  try {
+    const cfgPath = path.join(getDataDirPath(), 'terminal_lan_config.json');
+    if (fs.existsSync(cfgPath)) {
+      const raw = fs.readFileSync(cfgPath, 'utf8');
+      if (raw && raw.trim()) {
+        const parsed = JSON.parse(raw);
+        if (parsed && (parsed.dbMode === 'local' || parsed.dbMode === 'remote')) {
+          return res.json({
+            configured: true,
+            source: 'file',
+            dbMode: parsed.dbMode,
+            serverIp: String(parsed.serverIp || '').trim(),
+            serverPort: String(parsed.serverPort || '5000').trim() || '5000',
+            terminalName: String(parsed.terminalName || '').trim().toUpperCase(),
+            updatedAt: parsed.updatedAt || null
+          });
+        }
+      }
+    }
+    if (isSecondaryTerminal && centralServerHost) {
+      return res.json({
+        configured: true,
+        source: 'env',
+        dbMode: 'remote',
+        serverIp: String(centralServerHost).trim(),
+        serverPort: String(process.env.CENTRAL_SERVER_PORT || process.env.PORT || '5000'),
+        terminalName: String(process.env.DEFAULT_TERMINAL_NAME || 'CAJA_02').trim().toUpperCase(),
+        updatedAt: null
+      });
+    }
+    return res.json({ configured: false, isSecondaryTerminal });
+  } catch (err) {
+    console.error('Error en GET /api/local-terminal-config:', err.message);
+    return res.json({ configured: false, isSecondaryTerminal });
+  }
+});
+
+app.post('/api/local-terminal-config', (req, res) => {
+  try {
+    const body = req.body || {};
+    const dbMode = body.dbMode === 'remote' ? 'remote' : 'local';
+    const serverIp = String(body.serverIp || '').trim();
+    const serverPort = String(body.serverPort || '5000').trim() || '5000';
+    const terminalName = String(body.terminalName || '').trim().toUpperCase() || (dbMode === 'remote' ? 'CAJA_02' : 'CAJA_01');
+
+    if (dbMode === 'remote') {
+      const lowerIp = serverIp.toLowerCase();
+      if (!serverIp || lowerIp === '127.0.0.1' || lowerIp === 'localhost' || lowerIp === '0.0.0.0') {
+        return res.status(400).json({
+          success: false,
+          error: 'En modo Red LAN debe ingresar la IP de la computadora principal (ej: 192.168.x.x), no 127.0.0.1 ni localhost.'
+        });
+      }
+    }
+
+    const payload = {
+      dbMode,
+      serverIp: dbMode === 'remote' ? serverIp : '',
+      serverPort,
+      terminalName,
+      updatedAt: new Date().toISOString()
+    };
+
+    const ok = writeJsonFileAtomic('terminal_lan_config.json', payload);
+    if (!ok) {
+      return res.status(500).json({ success: false, error: 'No se pudo guardar la configuración LAN en disco.' });
+    }
+    return res.json({ success: true, config: payload });
+  } catch (err) {
+    console.error('Error en POST /api/local-terminal-config:', err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 app.get('/api/system/db-health', (req, res) => {
@@ -1313,6 +1394,32 @@ app.delete('/api/tasas/clear', async (req, res) => {
   }
 });
 
+app.get('/api/tasas/auto-config', async (req, res) => {
+  try {
+    const cfg = await getAutoTasaConfigDb();
+    res.json({ success: true, ...cfg });
+  } catch (err) {
+    console.error('Error en GET /api/tasas/auto-config:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/tasas/auto-config', async (req, res) => {
+  try {
+    const current = await getAutoTasaConfigDb();
+    const merged = {
+      mode: req.body?.mode ?? req.body?.auto_tasa_mode ?? current.mode,
+      interval: req.body?.interval ?? req.body?.auto_tasa_interval ?? current.interval,
+      fixedTime: req.body?.fixedTime ?? req.body?.auto_tasa_fixed_time ?? current.fixedTime
+    };
+    const saved = await saveAutoTasaConfigDb(merged);
+    res.json({ success: true, ...saved });
+  } catch (err) {
+    console.error('Error en POST /api/tasas/auto-config:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/movements', async (req, res) => {
   const movements = await getMovements();
   res.json(movements);
@@ -1609,7 +1716,7 @@ app.get('/api/sync/poll', async (req, res) => {
     // Company config sync: check in-memory cached company config
     const companyConfig = await getCompanyConfig();
     const clientConfigSig = req.query.config_sig || '';
-    const serverConfigSig = `${companyConfig?.nombre_comercio || ''}_${companyConfig?.rif || ''}_${companyConfig?.tamano_foto_buscador_pos || 'mediana'}_${companyConfig?.mostrar_fotos_en_buscador_pos !== false}_${companyConfig?.limite_productos_buscador_pos || 5}`;
+    const serverConfigSig = `${companyConfig?.nombre_comercio || ''}_${companyConfig?.rif || ''}_${companyConfig?.tamano_foto_buscador_pos || 'mediana'}_${companyConfig?.mostrar_fotos_en_buscador_pos !== false}_${companyConfig?.limite_productos_buscador_pos || 5}_${companyConfig?.auto_tasa_mode || 'off'}_${companyConfig?.auto_tasa_interval || '10'}_${companyConfig?.auto_tasa_fixed_time || '17:00'}`;
     if (companyConfig && (clientConfigSig ? clientConfigSig !== serverConfigSig : (companyConfig.nombre_comercio !== req.query.config_name || companyConfig.rif !== req.query.config_rif))) {
       result.config = companyConfig;
     }

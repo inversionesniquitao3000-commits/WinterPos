@@ -30,6 +30,8 @@ data/product_images/
 data/product_images/*
 backend/data/product_images/
 backend/data/product_images/*
+data/terminal_lan_config.json
+backend/data/terminal_lan_config.json
 *.sqlite
 *.sqlite3
 *.db

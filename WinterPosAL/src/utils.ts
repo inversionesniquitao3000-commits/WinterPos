@@ -888,8 +888,8 @@ export function printCierreTicketReport(
 export function getApiBaseUrl(): string {
   const browserHost = window.location.hostname;
   const isLocalHost = browserHost === 'localhost' || browserHost === '127.0.0.1';
-  const savedIp = localStorage.getItem('pos_lan_ip');
-  const savedPort = localStorage.getItem('pos_lan_port') || '5000';
+  const savedIp = (localStorage.getItem('pos_lan_ip') || '').trim();
+  const savedPort = (localStorage.getItem('pos_lan_port') || '5000').trim() || '5000';
   const dbMode = localStorage.getItem('pos_db_mode');
 
   // Si se está navegando desde una IP remota / red (como Tailscale 100.x.y.z o IP LAN en navegador móvil),
