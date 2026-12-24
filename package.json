@@ -1,13 +1,14 @@
 {
   "name": "winterpos",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "WinterPos Punto de Venta - Desktop Launcher",
   "main": "desktop-main.js",
   "type": "module",
   "scripts": {
     "start": "node desktop-main.js",
+    "version:bump": "node tools/bump-version.js",
     "build:frontend": "npm run build --prefix WinterPosAL",
-    "build:protect": "npm run build --prefix WinterPosAL && node tools/protect-backend.js"
+    "build:protect": "node tools/bump-version.js && npm run build --prefix WinterPosAL && node tools/protect-backend.js"
   },
   "devDependencies": {
     "javascript-obfuscator": "^5.5.0"

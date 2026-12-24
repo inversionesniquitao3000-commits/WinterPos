@@ -8,15 +8,25 @@ echo ====================================================================
 echo.
 echo Este asistente preparara los archivos protegidos para el instalador:
 echo.
-echo   1. Compilacion de Frontend Vite/React (sin sourcemaps).
-echo   2. Cifrado y Ofuscacion de Backend en 'dist_backend/'.
-echo   3. Aislamiento total de herramientas y claves de licencia.
+echo   1. Incremento automatico de version (package.json, version.ts, version.iss).
+echo   2. Compilacion de Frontend Vite/React (sin sourcemaps).
+echo   3. Cifrado y Ofuscacion de Backend en 'dist_backend/'.
+echo   4. Aislamiento total de herramientas y claves de licencia.
 echo.
 echo NOTA: Tu codigo original en 'backend/' permanecera 100%% INTACTO.
 echo ====================================================================
 echo.
 
-echo [1/2] Compilando Frontend React (Vite)...
+echo [1/3] Incrementando y sincronizando version automaticamente...
+node tools/bump-version.js %*
+if %errorlevel% neq 0 (
+    echo [ERROR] Error al incrementar la version del sistema.
+    pause
+    exit /b 1
+)
+
+echo.
+echo [2/3] Compilando Frontend React (Vite)...
 call npm --prefix WinterPosAL run build
 if %errorlevel% neq 0 (
     echo [ERROR] Error al compilar el Frontend. Revise los mensajes anteriores.
@@ -26,7 +36,7 @@ if %errorlevel% neq 0 (
 echo [OK] Frontend compilado en WinterPosAL/dist/.
 
 echo.
-echo [2/2] Generando Backend protegido en dist_backend/...
+echo [3/3] Generando Backend protegido en dist_backend/...
 node tools/protect-backend.js
 if %errorlevel% neq 0 (
     echo [ERROR] Error al proteger los modulos del Backend.
