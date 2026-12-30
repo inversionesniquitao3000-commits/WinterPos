@@ -618,7 +618,7 @@ export default function App() {
 
   const syncAutoTasaFromCompanyConfig = (cfg: CompanyConfig | null | undefined) => {
     if (!cfg || !cfg.auto_tasa_mode) return;
-    const nextMode = (cfg.auto_tasa_mode === 'usd' || cfg.auto_tasa_mode === 'eur') ? cfg.auto_tasa_mode : 'off';
+    const nextMode = (cfg.auto_tasa_mode === 'usd' || cfg.auto_tasa_mode === 'eur' || cfg.auto_tasa_mode === 'binance') ? cfg.auto_tasa_mode : 'off';
     const nextInterval = cfg.auto_tasa_interval || '10';
     const nextFixed = cfg.auto_tasa_fixed_time || '17:00';
     const prevMode = localStorage.getItem('pos_auto_tasa_mode') || 'off';
@@ -1728,15 +1728,15 @@ export default function App() {
   const isLocalHostOrigin = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
   const isCentralServer = isLocalHostOrigin && dbMode !== 'remote' && !isBackendSecondaryTerminal;
 
-  const handleSaveAutoTasaConfig = async (partial: { mode?: 'off' | 'usd' | 'eur'; interval?: string; fixedTime?: string }) => {
+  const handleSaveAutoTasaConfig = async (partial: { mode?: 'off' | 'usd' | 'eur' | 'binance'; interval?: string; fixedTime?: string }) => {
     const currentMode = companyConfigRef.current?.auto_tasa_mode
-      ?? ((localStorage.getItem('pos_auto_tasa_mode') as 'off' | 'usd' | 'eur') || 'off');
+      ?? ((localStorage.getItem('pos_auto_tasa_mode') as 'off' | 'usd' | 'eur' | 'binance') || 'off');
     const currentInterval = companyConfigRef.current?.auto_tasa_interval
       ?? (localStorage.getItem('pos_auto_tasa_interval') || '10');
     const currentFixed = companyConfigRef.current?.auto_tasa_fixed_time
       ?? (localStorage.getItem('pos_auto_tasa_fixed_time') || '17:00');
 
-    const nextMode: 'off' | 'usd' | 'eur' = partial.mode ?? currentMode;
+    const nextMode: 'off' | 'usd' | 'eur' | 'binance' = partial.mode ?? currentMode;
     const nextInterval = partial.interval ?? currentInterval;
     const nextFixed = partial.fixedTime ?? currentFixed;
 
@@ -1779,7 +1779,7 @@ export default function App() {
     const getEffectiveAutoConfig = () => {
       const cfg = companyConfigRef.current;
       const rawMode = cfg?.auto_tasa_mode ?? localStorage.getItem('pos_auto_tasa_mode') ?? 'off';
-      const mode: 'off' | 'usd' | 'eur' = (rawMode === 'usd' || rawMode === 'eur') ? rawMode : 'off';
+      const mode: 'off' | 'usd' | 'eur' | 'binance' = (rawMode === 'usd' || rawMode === 'eur' || rawMode === 'binance') ? rawMode : 'off';
       const interval = cfg?.auto_tasa_interval ?? localStorage.getItem('pos_auto_tasa_interval') ?? '10';
       const fixedTime = cfg?.auto_tasa_fixed_time ?? localStorage.getItem('pos_auto_tasa_fixed_time') ?? '17:00';
       return { mode, interval, fixedTime };
@@ -1815,8 +1815,8 @@ export default function App() {
           return;
         }
 
-        const rawValStr = autoMode === 'eur' ? bcvData.eur : bcvData.usd;
-        if (!rawValStr) throw new Error('Tasa no encontrada en respuesta BCV');
+        const rawValStr = autoMode === 'eur' ? bcvData.eur : (autoMode === 'binance' ? bcvData.binance : bcvData.usd);
+        if (!rawValStr) throw new Error('Tasa no encontrada en respuesta BCV/Binance');
 
         const cleanBcvStr = (val: any) => {
           if (!val) return 0;
@@ -1842,11 +1842,14 @@ export default function App() {
         const currentCobro = latestHistory ? latestHistory.tasa_cobro : 0;
 
         if (Math.abs(currentCobro - targetRate) >= 0.01) {
-          console.log(`[Auto BCV] 🔄 Actualización automática detectada: ${currentCobro} Bs ➡️ ${targetRate} Bs (${autoMode === 'eur' ? '€ Euro' : '$ Dólar'}). Aplicando en sistema...`);
-          const userLabel = autoMode === 'eur' ? 'SISTEMA (Auto BCV €)' : 'SISTEMA (Auto BCV $)';
+          const modeLabel = autoMode === 'eur' ? '€ Euro BCV' : (autoMode === 'binance' ? 'Binance USDT' : '$ Dólar BCV');
+          console.log(`[Auto Tasa] 🔄 Actualización automática detectada: ${currentCobro} Bs ➡️ ${targetRate} Bs (${modeLabel}). Aplicando en sistema...`);
+          const userLabel = autoMode === 'eur'
+            ? 'SISTEMA (Auto BCV €)'
+            : (autoMode === 'binance' ? 'SISTEMA (Auto Binance)' : 'SISTEMA (Auto BCV $)');
           await handleUpdateTasa(targetRate, targetRate, userLabel);
         } else {
-          console.log(`[Auto BCV] ✅ Validación periódica: Tasa al día con el BCV (${targetRate} Bs).`);
+          console.log(`[Auto Tasa] ✅ Validación periódica: Tasa al día (${targetRate} Bs).`);
         }
 
         if (intervalType === 'fixed') {
@@ -1947,6 +1950,7 @@ export default function App() {
   };
 
   const handleUpdateProduct = async (prod: Product) => {
+    const prevProd = products.find(p => p.id === prod.id);
     try {
       const res = await fetch(getApiUrl(`/productos/${prod.id}`), {
         method: 'PUT',
@@ -1959,6 +1963,56 @@ export default function App() {
         const saved = await res.json();
         const cleanedSaved = cleanProductObject(saved);
         setProducts(prev => prev.map(p => p.id === prod.id ? cleanedSaved : p));
+
+        // Registrar auditoría en Historial de Precios si hubo cambios en Costo, Detalle, Mayor o Bulto
+        if (prevProd) {
+          const adjDate = getLocalISODateString();
+          const user = currentUser?.nombre || 'SISTEMA';
+          const reason = cleanedSaved.usar_margen_sugerido
+            ? `Ajuste Ficha (Margen Sugerido · ${cleanedSaved.category || 'Categoría'})`
+            : cleanedSaved.fijar_margen
+              ? `Ajuste Ficha (Fijar por Margen %)`
+              : 'Modificación en Ficha de Producto';
+
+          const oldCost = Number(prevProd.precio_costo_usd || 0);
+          const newCost = Number(cleanedSaved.precio_costo_usd || 0);
+          const oldDetail = Number(prevProd.precio_detalle_usd || 0);
+          const newDetail = Number(cleanedSaved.precio_detalle_usd || 0);
+          const oldMayor = Number(prevProd.precio_mayor_usd || 0);
+          const newMayor = Number(cleanedSaved.precio_mayor_usd || 0);
+          const oldBulto = Number(prevProd.precio_bulto_usd || 0);
+          const newBulto = Number(cleanedSaved.precio_bulto_usd || 0);
+
+          const logs: PriceAdjustmentHistory[] = [];
+          const pushLog = (type: 'Costo' | 'Detalle' | 'Mayor' | 'Bulto', oldVal: number, newVal: number) => {
+            if (Math.abs(oldVal - newVal) >= 0.005) {
+              logs.push({
+                id: Date.now() + Math.random(),
+                date: adjDate,
+                productCode: cleanedSaved.barcode || prevProd.barcode || '',
+                productDescription: cleanedSaved.description || prevProd.description || '',
+                type,
+                precio_anterior: oldVal,
+                precio_nuevo: newVal,
+                motivo: reason,
+                usuario: user
+              });
+            }
+          };
+
+          pushLog('Costo', oldCost, newCost);
+          pushLog('Detalle', oldDetail, newDetail);
+          pushLog('Mayor', oldMayor, newMayor);
+          pushLog('Bulto', oldBulto, newBulto);
+
+          if (logs.length > 0) {
+            setPriceHistory(prevLogs => [...logs, ...prevLogs]);
+            for (const log of logs) {
+              postApiData('/price-history', { ...log, productId: cleanedSaved.id }).catch(() => {});
+            }
+          }
+        }
+
         return true;
       } else {
         const errData = await res.json();

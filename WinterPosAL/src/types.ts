@@ -19,6 +19,7 @@ export interface Product {
   ganancia_mayor?: number;
   ganancia_bulto?: number;
   fijar_margen?: boolean;
+  usar_margen_sugerido?: boolean;
   exento_impuesto: boolean;
   imagen_url: string;
   estado: 'Activo' | 'Inactivo';
@@ -44,6 +45,42 @@ export interface Product {
 }
 
 export type PriceType = 'DETALLE' | 'MAYOR' | 'BULTO';
+
+export interface CategoryMarginPolicy {
+  id?: number;
+  categoria: string;
+  detalle_min: number;
+  detalle_sugerido: number;
+  detalle_max: number;
+  mayor_min: number;
+  mayor_sugerido: number;
+  mayor_max: number;
+  bulto_min: number;
+  bulto_sugerido: number;
+  bulto_max: number;
+  criterio_observaciones: string;
+  activo: boolean;
+  updated_at?: string;
+}
+
+export interface MarginExceptionRule {
+  id?: number;
+  nombre: string;
+  palabras_clave: string;
+  categorias_aplicables: string;
+  detalle_min: number;
+  detalle_sugerido: number;
+  detalle_max: number;
+  mayor_min: number;
+  mayor_sugerido: number;
+  mayor_max: number;
+  bulto_min: number;
+  bulto_sugerido: number;
+  bulto_max: number;
+  criterio_observaciones: string;
+  activo: boolean;
+  updated_at?: string;
+}
 
 export interface Client {
   id: number;
@@ -195,7 +232,7 @@ export interface PriceAdjustmentHistory {
   date: string;
   productCode: string;
   productDescription: string;
-  type: 'Costo' | 'Detalle' | 'Mayor';
+  type: 'Costo' | 'Detalle' | 'Mayor' | 'Bulto';
   precio_anterior: number;
   precio_nuevo: number;
   motivo: string;
@@ -232,7 +269,7 @@ export interface CompanyConfig {
   imprentaApiToken?: string;
   ultimoNroControl?: string;
   biometrico?: BiometricConfig;
-  auto_tasa_mode?: 'off' | 'usd' | 'eur';
+  auto_tasa_mode?: 'off' | 'usd' | 'eur' | 'binance';
   auto_tasa_interval?: string;
   auto_tasa_fixed_time?: string;
 }

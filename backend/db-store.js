@@ -545,6 +545,49 @@ async function runSchemaMigrationsOnClient(client) {
     ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS ganancia_mayor NUMERIC(8, 2) DEFAULT 0;
     ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS ganancia_bulto NUMERIC(8, 2) DEFAULT 0;
     ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS fijar_margen BOOLEAN DEFAULT FALSE;
+    ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS usar_margen_sugerido BOOLEAN DEFAULT FALSE;
+    DO $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'tipo_precio_ajuste') THEN
+        ALTER TYPE tipo_precio_ajuste ADD VALUE IF NOT EXISTS 'Bulto';
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      NULL;
+    END $$;
+    CREATE TABLE IF NOT EXISTS Politicas_Margen_Categoria (
+      id SERIAL PRIMARY KEY,
+      categoria VARCHAR(120) NOT NULL UNIQUE,
+      detalle_min NUMERIC(8, 2) NOT NULL DEFAULT 20.00,
+      detalle_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 30.00,
+      detalle_max NUMERIC(8, 2) NOT NULL DEFAULT 40.00,
+      mayor_min NUMERIC(8, 2) NOT NULL DEFAULT 12.00,
+      mayor_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 15.00,
+      mayor_max NUMERIC(8, 2) NOT NULL DEFAULT 22.00,
+      bulto_min NUMERIC(8, 2) NOT NULL DEFAULT 6.00,
+      bulto_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 8.00,
+      bulto_max NUMERIC(8, 2) NOT NULL DEFAULT 14.00,
+      criterio_observaciones TEXT DEFAULT '',
+      activo BOOLEAN DEFAULT TRUE,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS Excepciones_Margen (
+      id SERIAL PRIMARY KEY,
+      nombre VARCHAR(120) NOT NULL,
+      palabras_clave TEXT NOT NULL,
+      categorias_aplicables TEXT DEFAULT '',
+      detalle_min NUMERIC(8, 2) NOT NULL DEFAULT 10.00,
+      detalle_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 12.00,
+      detalle_max NUMERIC(8, 2) NOT NULL DEFAULT 15.00,
+      mayor_min NUMERIC(8, 2) NOT NULL DEFAULT 6.00,
+      mayor_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 9.00,
+      mayor_max NUMERIC(8, 2) NOT NULL DEFAULT 12.00,
+      bulto_min NUMERIC(8, 2) NOT NULL DEFAULT 4.00,
+      bulto_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 6.00,
+      bulto_max NUMERIC(8, 2) NOT NULL DEFAULT 8.00,
+      criterio_observaciones TEXT DEFAULT '',
+      activo BOOLEAN DEFAULT TRUE,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
     ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS porcentaje_impuesto NUMERIC(5, 2) DEFAULT 0;
     ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS a_granel BOOLEAN DEFAULT FALSE;
     ALTER TABLE IF EXISTS Productos ADD COLUMN IF NOT EXISTS fecha_vencimiento VARCHAR(50);
@@ -1238,7 +1281,7 @@ const DEFAULT_AUTO_TASA_CONFIG = {
 function normalizeAutoTasaConfig(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const rawMode = String(src.mode ?? src.auto_tasa_mode ?? 'off').toLowerCase().trim();
-  const mode = (rawMode === 'usd' || rawMode === 'eur') ? rawMode : 'off';
+  const mode = (rawMode === 'usd' || rawMode === 'eur' || rawMode === 'binance') ? rawMode : 'off';
   const rawInterval = String(src.interval ?? src.auto_tasa_interval ?? '10').trim();
   const validIntervals = ['10', '15', '20', '30', '60', '120', 'fixed'];
   const interval = validIntervals.includes(rawInterval) ? rawInterval : '10';
@@ -1930,6 +1973,7 @@ export async function getProducts() {
           ganancia_mayor: parseFloat(r.ganancia_mayor || 0),
           ganancia_bulto: parseFloat(r.ganancia_bulto || 0),
           fijar_margen: !!r.fijar_margen,
+          usar_margen_sugerido: !!r.usar_margen_sugerido,
           exento_impuesto: !!r.exento_impuesto,
           imagen_url: r.imagen_url || '',
           etiqueta_mayor: r.etiqueta_mayor || '',
@@ -1984,9 +2028,9 @@ export async function saveProduct(p) {
       const esComboVal = !!p.es_combo;
 
       const res = await pool.query(
-        `INSERT INTO Productos (codigo_barras_clave, descripcion, categoria, stock_actual, stock_minimo, precio_costo_usd, precio_detalle_usd, precio_mayor_usd, precio_bulto_usd, cantidad_mayorista, cant_bulto, ganancia_detalle, ganancia_mayor, ganancia_bulto, fijar_margen, exento_impuesto, imagen_url, estado, a_granel, fecha_vencimiento, porcentaje_impuesto, es_combo, etiqueta_mayor, imagen_mayor_url, etiqueta_bulto, imagen_bulto_url, preguntar_presentacion)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) RETURNING id`,
-        [p.barcode, p.description, p.category, stockActual, stockMinimo, parseFloat(p.precio_costo_usd) || 0, parseFloat(p.precio_detalle_usd) || 0, parseFloat(p.precio_mayor_usd) || 0, parseFloat(p.precio_bulto_usd) || 0, cantMayorista, parseInt(p.cant_bulto) || 0, parseFloat(p.ganancia_detalle) || 0, parseFloat(p.ganancia_mayor) || 0, parseFloat(p.ganancia_bulto) || 0, !!p.fijar_margen, p.exento_impuesto, p.imagen_url, p.estado || 'Activo', p.a_granel || false, p.fecha_vencimiento || null, p.porcentaje_impuesto || 0, esComboVal, (p.etiqueta_mayor || '').trim(), p.imagen_mayor_url || '', (p.etiqueta_bulto || '').trim(), p.imagen_bulto_url || '', !!p.preguntar_presentacion]
+        `INSERT INTO Productos (codigo_barras_clave, descripcion, categoria, stock_actual, stock_minimo, precio_costo_usd, precio_detalle_usd, precio_mayor_usd, precio_bulto_usd, cantidad_mayorista, cant_bulto, ganancia_detalle, ganancia_mayor, ganancia_bulto, fijar_margen, exento_impuesto, imagen_url, estado, a_granel, fecha_vencimiento, porcentaje_impuesto, es_combo, etiqueta_mayor, imagen_mayor_url, etiqueta_bulto, imagen_bulto_url, preguntar_presentacion, usar_margen_sugerido)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) RETURNING id`,
+        [p.barcode, p.description, p.category, stockActual, stockMinimo, parseFloat(p.precio_costo_usd) || 0, parseFloat(p.precio_detalle_usd) || 0, parseFloat(p.precio_mayor_usd) || 0, parseFloat(p.precio_bulto_usd) || 0, cantMayorista, parseInt(p.cant_bulto) || 0, parseFloat(p.ganancia_detalle) || 0, parseFloat(p.ganancia_mayor) || 0, parseFloat(p.ganancia_bulto) || 0, !!p.fijar_margen, p.exento_impuesto, p.imagen_url, p.estado || 'Activo', p.a_granel || false, p.fecha_vencimiento || null, p.porcentaje_impuesto || 0, esComboVal, (p.etiqueta_mayor || '').trim(), p.imagen_mayor_url || '', (p.etiqueta_bulto || '').trim(), p.imagen_bulto_url || '', !!p.preguntar_presentacion, !!p.usar_margen_sugerido]
       );
       return { ...p, id: res.rows[0].id, stock_actual: stockActual, stock_minimo: stockMinimo, cantidad_mayorista: cantMayorista, es_combo: esComboVal, etiqueta_mayor: (p.etiqueta_mayor || '').trim(), imagen_mayor_url: p.imagen_mayor_url || '', etiqueta_bulto: (p.etiqueta_bulto || '').trim(), imagen_bulto_url: p.imagen_bulto_url || '', preguntar_presentacion: !!p.preguntar_presentacion };
     } catch (err) {
@@ -2017,9 +2061,9 @@ export async function updateProduct(p) {
       const res = await pool.query(
         `UPDATE Productos 
          SET codigo_barras_clave = $1, descripcion = $2, categoria = $3, stock_minimo = $4, precio_costo_usd = $5, precio_detalle_usd = $6, precio_mayor_usd = $7, precio_bulto_usd = $8, cantidad_mayorista = $9, cant_bulto = $10, ganancia_detalle = $11, ganancia_mayor = $12, ganancia_bulto = $13, fijar_margen = $14, exento_impuesto = $15, imagen_url = $16, estado = $17, a_granel = $18, fecha_vencimiento = $19, porcentaje_impuesto = $20, stock_actual = $21, es_combo = COALESCE($22, es_combo),
-             etiqueta_mayor = COALESCE($23, etiqueta_mayor), imagen_mayor_url = COALESCE($24, imagen_mayor_url), etiqueta_bulto = COALESCE($25, etiqueta_bulto), imagen_bulto_url = COALESCE($26, imagen_bulto_url), preguntar_presentacion = COALESCE($27, preguntar_presentacion)
-         WHERE id = $28 RETURNING *`,
-        [barcode, description, category, stockMinimo, parseFloat(p.precio_costo_usd) || 0, parseFloat(p.precio_detalle_usd) || 0, parseFloat(p.precio_mayor_usd) || 0, parseFloat(p.precio_bulto_usd) || 0, cantMayorista, parseInt(p.cant_bulto) || 0, parseFloat(p.ganancia_detalle) || 0, parseFloat(p.ganancia_mayor) || 0, parseFloat(p.ganancia_bulto) || 0, !!p.fijar_margen, !!p.exento_impuesto, p.imagen_url || '', p.estado || 'Activo', isGranel, p.fecha_vencimiento || null, parseFloat(p.porcentaje_impuesto || 0), stockActual, p.es_combo !== undefined ? !!p.es_combo : null, p.etiqueta_mayor !== undefined ? String(p.etiqueta_mayor || '').trim() : null, p.imagen_mayor_url !== undefined ? String(p.imagen_mayor_url || '') : null, p.etiqueta_bulto !== undefined ? String(p.etiqueta_bulto || '').trim() : null, p.imagen_bulto_url !== undefined ? String(p.imagen_bulto_url || '') : null, p.preguntar_presentacion !== undefined ? !!p.preguntar_presentacion : null, prodId]
+             etiqueta_mayor = COALESCE($23, etiqueta_mayor), imagen_mayor_url = COALESCE($24, imagen_mayor_url), etiqueta_bulto = COALESCE($25, etiqueta_bulto), imagen_bulto_url = COALESCE($26, imagen_bulto_url), preguntar_presentacion = COALESCE($27, preguntar_presentacion), usar_margen_sugerido = COALESCE($28, usar_margen_sugerido)
+         WHERE id = $29 RETURNING *`,
+        [barcode, description, category, stockMinimo, parseFloat(p.precio_costo_usd) || 0, parseFloat(p.precio_detalle_usd) || 0, parseFloat(p.precio_mayor_usd) || 0, parseFloat(p.precio_bulto_usd) || 0, cantMayorista, parseInt(p.cant_bulto) || 0, parseFloat(p.ganancia_detalle) || 0, parseFloat(p.ganancia_mayor) || 0, parseFloat(p.ganancia_bulto) || 0, !!p.fijar_margen, !!p.exento_impuesto, p.imagen_url || '', p.estado || 'Activo', isGranel, p.fecha_vencimiento || null, parseFloat(p.porcentaje_impuesto || 0), stockActual, p.es_combo !== undefined ? !!p.es_combo : null, p.etiqueta_mayor !== undefined ? String(p.etiqueta_mayor || '').trim() : null, p.imagen_mayor_url !== undefined ? String(p.imagen_mayor_url || '') : null, p.etiqueta_bulto !== undefined ? String(p.etiqueta_bulto || '').trim() : null, p.imagen_bulto_url !== undefined ? String(p.imagen_bulto_url || '') : null, p.preguntar_presentacion !== undefined ? !!p.preguntar_presentacion : null, p.usar_margen_sugerido !== undefined ? !!p.usar_margen_sugerido : null, prodId]
       );
       if (res.rowCount > 0) {
         const r = res.rows[0];
@@ -2041,6 +2085,7 @@ export async function updateProduct(p) {
           ganancia_mayor: parseFloat(r.ganancia_mayor || 0),
           ganancia_bulto: parseFloat(r.ganancia_bulto || 0),
           fijar_margen: !!r.fijar_margen,
+          usar_margen_sugerido: !!r.usar_margen_sugerido,
           exento_impuesto: !!r.exento_impuesto,
           porcentaje_impuesto: parseFloat(r.porcentaje_impuesto || 0),
           a_granel: !!r.a_granel,
@@ -2229,6 +2274,10 @@ export async function updateProductPrices(prodId, prices) {
       if (fijarMargen !== null) {
         setClauses.push(`fijar_margen = $${pIdx++}`);
         params.push(fijarMargen);
+      }
+      if (prices.usar_margen_sugerido !== undefined) {
+        setClauses.push(`usar_margen_sugerido = $${pIdx++}`);
+        params.push(!!prices.usar_margen_sugerido);
       }
 
       params.push(prodId);
@@ -4515,24 +4564,57 @@ export async function getPriceHistory() {
 }
 
 export async function savePriceHistory(h) {
+  const priceType = h.priceType || h.type || 'Costo';
+  const oldPrice = parseFloat(h.oldPrice ?? h.precio_anterior ?? 0) || 0;
+  const newPrice = parseFloat(h.newPrice ?? h.precio_nuevo ?? 0) || 0;
+  const motivo = String(h.motivo || 'Ajuste de Precio').slice(0, 255);
+  const usuarioName = String(h.usuario || '').trim();
+
   if (usePostgres) {
     try {
-      const prodRes = await pool.query('SELECT id FROM Productos WHERE codigo_barras_clave = $1', [h.productCode]);
-      const userRes = await pool.query('SELECT id FROM Usuarios LIMIT 1');
+      let prodId = h.productId ? parseInt(h.productId, 10) : null;
+      if (!prodId || isNaN(prodId)) {
+        const prodRes = await pool.query(
+          'SELECT id FROM Productos WHERE UPPER(TRIM(codigo_barras_clave)) = UPPER(TRIM($1)) LIMIT 1',
+          [String(h.productCode || '')]
+        );
+        if (prodRes.rowCount > 0) prodId = prodRes.rows[0].id;
+      }
 
-      if (prodRes.rowCount > 0) {
-        const prodId = prodRes.rows[0].id;
-        const userId = userRes.rowCount > 0 ? userRes.rows[0].id : 1;
+      let userId = 1;
+      if (usuarioName) {
+        const uMatch = await pool.query(
+          'SELECT id FROM Usuarios WHERE UPPER(TRIM(nombre)) = UPPER(TRIM($1)) OR UPPER(TRIM(usuario)) = UPPER(TRIM($1)) LIMIT 1',
+          [usuarioName]
+        );
+        if (uMatch.rowCount > 0) {
+          userId = uMatch.rows[0].id;
+        } else {
+          const uAny = await pool.query('SELECT id FROM Usuarios ORDER BY id ASC LIMIT 1');
+          if (uAny.rowCount > 0) userId = uAny.rows[0].id;
+        }
+      } else {
+        const uAny = await pool.query('SELECT id FROM Usuarios ORDER BY id ASC LIMIT 1');
+        if (uAny.rowCount > 0) userId = uAny.rows[0].id;
+      }
 
+      if (prodId) {
         const res = await pool.query(
           `INSERT INTO Historial_Precios (producto_id, usuario_id, tipo_precio, precio_anterior, precio_nuevo, motivo)
            VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, fecha`,
-          [prodId, userId, h.priceType, h.oldPrice, h.newPrice, h.motivo]
+          [prodId, userId, priceType, oldPrice, newPrice, motivo]
         );
         return {
           ...h,
-          id: res.rows[0].id,
-          date: getLocalISODateString(new Date(res.rows[0].fecha))
+          type: priceType,
+          priceType,
+          precio_anterior: oldPrice,
+          oldPrice,
+          precio_nuevo: newPrice,
+          newPrice,
+          motivo,
+          id: parseInt(res.rows[0].id, 10),
+          date: getLocalISODateString(res.rows[0].fecha)
         };
       }
     } catch (err) {
@@ -4540,7 +4622,17 @@ export async function savePriceHistory(h) {
     }
   }
   const history = readJsonFile('price_history.json', []);
-  const newItem = { ...h, id: Date.now() };
+  const newItem = {
+    ...h,
+    type: priceType,
+    priceType,
+    precio_anterior: oldPrice,
+    oldPrice,
+    precio_nuevo: newPrice,
+    newPrice,
+    motivo,
+    id: Date.now()
+  };
   history.push(newItem);
   writeJsonFile('price_history.json', history);
   return newItem;
@@ -8990,3 +9082,278 @@ export async function getInventoryAbcReport(days = 90, metric = 'sales') {
 
 
 
+
+// =========================================================================
+// POLÍTICAS Y EXCEPCIONES DE MÁRGENES POR CATEGORÍA (MULTI-COMERCIO)
+// =========================================================================
+export const DEFAULT_CATEGORY_MARGIN_TEMPLATE = [
+  { categoria: 'ALIMENTOS', detalle_min: 20, detalle_sugerido: 25, detalle_max: 30, mayor_min: 12, mayor_sugerido: 15, mayor_max: 20, bulto_min: 6, bulto_sugerido: 8, bulto_max: 12, criterio_observaciones: 'Alimentos generales de consumo diario.', activo: true },
+  { categoria: 'ALIMENTOS / VIVERES', detalle_min: 20, detalle_sugerido: 25, detalle_max: 30, mayor_min: 12, mayor_sugerido: 15, mayor_max: 20, bulto_min: 6, bulto_sugerido: 8, bulto_max: 12, criterio_observaciones: 'Alta rotación (aceite, arroz, harina, pasta). Revisar excepciones de marcas reguladas o de altísima rotación.', activo: true },
+  { categoria: 'BEBIDAS', detalle_min: 15, detalle_sugerido: 25, detalle_max: 30, mayor_min: 10, mayor_sugerido: 15, mayor_max: 20, bulto_min: 5, bulto_sugerido: 8, bulto_max: 12, criterio_observaciones: 'Refrescos, aguas y bebidas. Revisar excepciones de líneas de alta rotación.', activo: true },
+  { categoria: 'CARNICERIA / PESCADERIA', detalle_min: 25, detalle_sugerido: 30, detalle_max: 35, mayor_min: 15, mayor_sugerido: 20, mayor_max: 25, bulto_min: 10, bulto_sugerido: 12, bulto_max: 16, criterio_observaciones: 'Ayuda a cubrir merma por peso/refrigeración y costo de frío.', activo: true },
+  { categoria: 'CHARCUTERIA / REFRIGERADOS', detalle_min: 25, detalle_sugerido: 30, detalle_max: 35, mayor_min: 15, mayor_sugerido: 20, mayor_max: 25, bulto_min: 10, bulto_sugerido: 12, bulto_max: 16, criterio_observaciones: 'Quesos, jamones y lácteos (alto costo de cadena de frío y posible merma).', activo: true },
+  { categoria: 'CHUCHERIAS / CONFITERIA', detalle_min: 40, detalle_sugerido: 55, detalle_max: 80, mayor_min: 25, mayor_sugerido: 35, mayor_max: 50, bulto_min: 15, bulto_sugerido: 20, bulto_max: 30, criterio_observaciones: 'Compra impulsiva de bajo ticket.', activo: true },
+  { categoria: 'CUIDADO PERSONAL', detalle_min: 30, detalle_sugerido: 38, detalle_max: 45, mayor_min: 18, mayor_sugerido: 22, mayor_max: 28, bulto_min: 10, bulto_sugerido: 14, bulto_max: 18, criterio_observaciones: 'Champú, desodorante, cremas, jabones. Rotación media.', activo: true },
+  { categoria: 'FARMACIA / SALUD', detalle_min: 35, detalle_sugerido: 42, detalle_max: 50, mayor_min: 20, mayor_sugerido: 25, mayor_max: 32, bulto_min: 12, bulto_sugerido: 16, bulto_max: 22, criterio_observaciones: 'Analgésicos, primeros auxilios y productos de conveniencia rápida.', activo: true },
+  { categoria: 'FERRETERIA', detalle_min: 40, detalle_sugerido: 55, detalle_max: 70, mayor_min: 25, mayor_sugerido: 35, mayor_max: 45, bulto_min: 15, bulto_sugerido: 22, bulto_max: 30, criterio_observaciones: 'Baja rotación (abrazaderas, tornillería, bombillos, cables); compensa el tiempo en estante.', activo: true },
+  { categoria: 'GENERAL', detalle_min: 30, detalle_sugerido: 35, detalle_max: 45, mayor_min: 18, mayor_sugerido: 22, mayor_max: 28, bulto_min: 10, bulto_sugerido: 14, bulto_max: 18, criterio_observaciones: 'Rango base para artículos mixtos que no encajen en otra categoría.', activo: true },
+  { categoria: 'HELADOS', detalle_min: 30, detalle_sugerido: 38, detalle_max: 45, mayor_min: 18, mayor_sugerido: 22, mayor_max: 28, bulto_min: 10, bulto_sugerido: 15, bulto_max: 20, criterio_observaciones: 'Compensación por consumo eléctrico del congelador.', activo: true },
+  { categoria: 'HOGAR', detalle_min: 30, detalle_sugerido: 40, detalle_max: 50, mayor_min: 18, mayor_sugerido: 25, mayor_max: 32, bulto_min: 10, bulto_sugerido: 15, bulto_max: 22, criterio_observaciones: 'Plásticos, desechables, utensilios y artículos para la casa.', activo: true },
+  { categoria: 'LIBRERIA / PAPELERIA', detalle_min: 30, detalle_sugerido: 45, detalle_max: 60, mayor_min: 20, mayor_sugerido: 28, mayor_max: 38, bulto_min: 12, bulto_sugerido: 18, bulto_max: 25, criterio_observaciones: 'Según producto (papel/resmas más cerca del 30%; marcadores y útiles al 50%–60%).', activo: true },
+  { categoria: 'LIMPIEZA', detalle_min: 25, detalle_sugerido: 30, detalle_max: 35, mayor_min: 15, mayor_sugerido: 18, mayor_max: 24, bulto_min: 8, bulto_sugerido: 12, bulto_max: 16, criterio_observaciones: 'Detergentes, cloro, desinfectantes y esponjas.', activo: true },
+  { categoria: 'MANICERIA / ESPECIES', detalle_min: 45, detalle_sugerido: 55, detalle_max: 70, mayor_min: 28, mayor_sugerido: 35, mayor_max: 45, bulto_min: 15, bulto_sugerido: 22, bulto_max: 30, criterio_observaciones: 'Condimentos y frutos secos (sobre todo si se fraccionan o detallan).', activo: true },
+  { categoria: 'PANADERIA / PASTELERIA', detalle_min: 30, detalle_sugerido: 40, detalle_max: 50, mayor_min: 18, mayor_sugerido: 25, mayor_max: 32, bulto_min: 10, bulto_sugerido: 15, bulto_max: 20, criterio_observaciones: 'Productos de vencimiento corto; permite cubrir posibles pérdidas.', activo: true },
+  { categoria: 'QUINCALLERIA / VARIEDADES', detalle_min: 40, detalle_sugerido: 55, detalle_max: 70, mayor_min: 25, mayor_sugerido: 35, mayor_max: 45, bulto_min: 15, bulto_sugerido: 22, bulto_max: 30, criterio_observaciones: 'Accesorios, pilas, bolsas de regalo y artículos de rotación lenta.', activo: true }
+];
+
+export const DEFAULT_MARGIN_EXCEPTIONS_TEMPLATE = [
+  {
+    nombre: 'Productos Polar (Víveres y Bebidas)',
+    palabras_clave: 'POLAR, HARINA PAN, P.A.N, MAZEITE, MALTIN, POLARCITA, RIKESA, TODDY, PRIMOR, MAVES, MIGURT, PEPSI',
+    categorias_aplicables: 'ALIMENTOS, ALIMENTOS / VIVERES, BEBIDAS',
+    detalle_min: 10, detalle_sugerido: 12, detalle_max: 15,
+    mayor_min: 7, mayor_sugerido: 9, mayor_max: 12,
+    bulto_min: 4, bulto_sugerido: 6, bulto_max: 8,
+    criterio_observaciones: 'Excepción de alta rotación (10%–15% sobre costo). Editable o eliminable por cada comercio.',
+    activo: true
+  }
+];
+
+function normalizeMarginPolicyRow(r) {
+  return {
+    id: r.id ? parseInt(r.id, 10) : undefined,
+    categoria: String(r.categoria || '').trim().toUpperCase(),
+    detalle_min: Number(r.detalle_min ?? 20),
+    detalle_sugerido: Number(r.detalle_sugerido ?? 30),
+    detalle_max: Number(r.detalle_max ?? 40),
+    mayor_min: Number(r.mayor_min ?? 12),
+    mayor_sugerido: Number(r.mayor_sugerido ?? 15),
+    mayor_max: Number(r.mayor_max ?? 22),
+    bulto_min: Number(r.bulto_min ?? 6),
+    bulto_sugerido: Number(r.bulto_sugerido ?? 8),
+    bulto_max: Number(r.bulto_max ?? 14),
+    criterio_observaciones: String(r.criterio_observaciones || ''),
+    activo: r.activo !== false,
+    updated_at: r.updated_at || new Date().toISOString()
+  };
+}
+
+function normalizeMarginExceptionRow(r) {
+  return {
+    id: r.id ? parseInt(r.id, 10) : undefined,
+    nombre: String(r.nombre || '').trim(),
+    palabras_clave: String(r.palabras_clave || '').trim(),
+    categorias_aplicables: String(r.categorias_aplicables || '').trim(),
+    detalle_min: Number(r.detalle_min ?? 10),
+    detalle_sugerido: Number(r.detalle_sugerido ?? 12),
+    detalle_max: Number(r.detalle_max ?? 15),
+    mayor_min: Number(r.mayor_min ?? 6),
+    mayor_sugerido: Number(r.mayor_sugerido ?? 9),
+    mayor_max: Number(r.mayor_max ?? 12),
+    bulto_min: Number(r.bulto_min ?? 4),
+    bulto_sugerido: Number(r.bulto_sugerido ?? 6),
+    bulto_max: Number(r.bulto_max ?? 8),
+    criterio_observaciones: String(r.criterio_observaciones || ''),
+    activo: r.activo !== false,
+    updated_at: r.updated_at || new Date().toISOString()
+  };
+}
+
+export async function getMarginPoliciesDb() {
+  if (usePostgres) {
+    try {
+      const [polRes, excRes] = await Promise.all([
+        pool.query('SELECT * FROM Politicas_Margen_Categoria ORDER BY categoria ASC'),
+        pool.query('SELECT * FROM Excepciones_Margen ORDER BY id ASC')
+      ]);
+      return {
+        policies: polRes.rows.map(normalizeMarginPolicyRow),
+        exceptions: excRes.rows.map(normalizeMarginExceptionRow)
+      };
+    } catch (err) {
+      console.error('Error en getMarginPoliciesDb (Postgres):', err.message);
+    }
+  }
+  return {
+    policies: readJsonFile('margin_policies.json', []).map(normalizeMarginPolicyRow),
+    exceptions: readJsonFile('margin_exceptions.json', []).map(normalizeMarginExceptionRow)
+  };
+}
+
+export async function saveMarginPolicyDb(policyInput) {
+  const p = normalizeMarginPolicyRow(policyInput || {});
+  if (!p.categoria) throw new Error('Debe indicar el nombre de la categoría.');
+
+  if (usePostgres) {
+    try {
+      const res = await pool.query(
+        `INSERT INTO Politicas_Margen_Categoria
+          (categoria, detalle_min, detalle_sugerido, detalle_max, mayor_min, mayor_sugerido, mayor_max, bulto_min, bulto_sugerido, bulto_max, criterio_observaciones, activo, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,CURRENT_TIMESTAMP)
+         ON CONFLICT (categoria) DO UPDATE SET
+           detalle_min = EXCLUDED.detalle_min,
+           detalle_sugerido = EXCLUDED.detalle_sugerido,
+           detalle_max = EXCLUDED.detalle_max,
+           mayor_min = EXCLUDED.mayor_min,
+           mayor_sugerido = EXCLUDED.mayor_sugerido,
+           mayor_max = EXCLUDED.mayor_max,
+           bulto_min = EXCLUDED.bulto_min,
+           bulto_sugerido = EXCLUDED.bulto_sugerido,
+           bulto_max = EXCLUDED.bulto_max,
+           criterio_observaciones = EXCLUDED.criterio_observaciones,
+           activo = EXCLUDED.activo,
+           updated_at = CURRENT_TIMESTAMP
+         RETURNING *`,
+        [p.categoria, p.detalle_min, p.detalle_sugerido, p.detalle_max, p.mayor_min, p.mayor_sugerido, p.mayor_max, p.bulto_min, p.bulto_sugerido, p.bulto_max, p.criterio_observaciones, p.activo]
+      );
+      const saved = normalizeMarginPolicyRow(res.rows[0]);
+      // Sync JSON backup asynchronously
+      try {
+        const all = await pool.query('SELECT * FROM Politicas_Margen_Categoria ORDER BY categoria ASC');
+        writeJsonFile('margin_policies.json', all.rows.map(normalizeMarginPolicyRow));
+      } catch (_) {}
+      return saved;
+    } catch (err) {
+      console.error('Error en saveMarginPolicyDb (Postgres):', err.message);
+      throw err;
+    }
+  }
+
+  const list = readJsonFile('margin_policies.json', []);
+  const idx = list.findIndex(x => String(x.categoria || '').trim().toUpperCase() === p.categoria);
+  const saved = { ...p, id: idx >= 0 ? (list[idx].id || idx + 1) : Date.now(), updated_at: new Date().toISOString() };
+  if (idx >= 0) list[idx] = saved; else list.push(saved);
+  writeJsonFile('margin_policies.json', list);
+  return saved;
+}
+
+export async function saveMarginPoliciesBulkDb(policiesArray = []) {
+  const savedList = [];
+  for (const item of policiesArray) {
+    if (!item || !String(item.categoria || '').trim()) continue;
+    const saved = await saveMarginPolicyDb(item);
+    savedList.push(saved);
+  }
+  return savedList;
+}
+
+export async function deleteMarginPolicyDb(idOrCat) {
+  if (usePostgres) {
+    try {
+      const numId = parseInt(String(idOrCat), 10);
+      if (!isNaN(numId) && String(numId) === String(idOrCat).trim()) {
+        await pool.query('DELETE FROM Politicas_Margen_Categoria WHERE id = $1', [numId]);
+      } else {
+        await pool.query('DELETE FROM Politicas_Margen_Categoria WHERE UPPER(TRIM(categoria)) = UPPER(TRIM($1))', [String(idOrCat)]);
+      }
+      const all = await pool.query('SELECT * FROM Politicas_Margen_Categoria ORDER BY categoria ASC');
+      writeJsonFile('margin_policies.json', all.rows.map(normalizeMarginPolicyRow));
+      return true;
+    } catch (err) {
+      console.error('Error en deleteMarginPolicyDb (Postgres):', err.message);
+      throw err;
+    }
+  }
+  const list = readJsonFile('margin_policies.json', []);
+  const next = list.filter(x => String(x.id) !== String(idOrCat) && String(x.categoria || '').toUpperCase() !== String(idOrCat).toUpperCase());
+  writeJsonFile('margin_policies.json', next);
+  return true;
+}
+
+export async function saveMarginExceptionDb(excInput) {
+  const e = normalizeMarginExceptionRow(excInput || {});
+  if (!e.nombre || !e.palabras_clave) throw new Error('Debe indicar nombre y palabras clave para la excepción.');
+
+  if (usePostgres) {
+    try {
+      let res;
+      if (e.id) {
+        res = await pool.query(
+          `UPDATE Excepciones_Margen SET
+            nombre=$1, palabras_clave=$2, categorias_aplicables=$3,
+            detalle_min=$4, detalle_sugerido=$5, detalle_max=$6,
+            mayor_min=$7, mayor_sugerido=$8, mayor_max=$9,
+            bulto_min=$10, bulto_sugerido=$11, bulto_max=$12,
+            criterio_observaciones=$13, activo=$14, updated_at=CURRENT_TIMESTAMP
+           WHERE id=$15 RETURNING *`,
+          [e.nombre, e.palabras_clave, e.categorias_aplicables, e.detalle_min, e.detalle_sugerido, e.detalle_max, e.mayor_min, e.mayor_sugerido, e.mayor_max, e.bulto_min, e.bulto_sugerido, e.bulto_max, e.criterio_observaciones, e.activo, e.id]
+        );
+      } else {
+        res = await pool.query(
+          `INSERT INTO Excepciones_Margen
+            (nombre, palabras_clave, categorias_aplicables, detalle_min, detalle_sugerido, detalle_max, mayor_min, mayor_sugerido, mayor_max, bulto_min, bulto_sugerido, bulto_max, criterio_observaciones, activo, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,CURRENT_TIMESTAMP) RETURNING *`,
+          [e.nombre, e.palabras_clave, e.categorias_aplicables, e.detalle_min, e.detalle_sugerido, e.detalle_max, e.mayor_min, e.mayor_sugerido, e.mayor_max, e.bulto_min, e.bulto_sugerido, e.bulto_max, e.criterio_observaciones, e.activo]
+        );
+      }
+      const saved = normalizeMarginExceptionRow(res.rows[0]);
+      try {
+        const all = await pool.query('SELECT * FROM Excepciones_Margen ORDER BY id ASC');
+        writeJsonFile('margin_exceptions.json', all.rows.map(normalizeMarginExceptionRow));
+      } catch (_) {}
+      return saved;
+    } catch (err) {
+      console.error('Error en saveMarginExceptionDb (Postgres):', err.message);
+      throw err;
+    }
+  }
+
+  const list = readJsonFile('margin_exceptions.json', []);
+  const idx = e.id ? list.findIndex(x => String(x.id) === String(e.id)) : -1;
+  const saved = { ...e, id: idx >= 0 ? list[idx].id : Date.now(), updated_at: new Date().toISOString() };
+  if (idx >= 0) list[idx] = saved; else list.push(saved);
+  writeJsonFile('margin_exceptions.json', list);
+  return saved;
+}
+
+export async function deleteMarginExceptionDb(id) {
+  const numId = parseInt(String(id), 10);
+  if (usePostgres && !isNaN(numId)) {
+    try {
+      await pool.query('DELETE FROM Excepciones_Margen WHERE id = $1', [numId]);
+      const all = await pool.query('SELECT * FROM Excepciones_Margen ORDER BY id ASC');
+      writeJsonFile('margin_exceptions.json', all.rows.map(normalizeMarginExceptionRow));
+      return true;
+    } catch (err) {
+      console.error('Error en deleteMarginExceptionDb (Postgres):', err.message);
+      throw err;
+    }
+  }
+  const list = readJsonFile('margin_exceptions.json', []);
+  writeJsonFile('margin_exceptions.json', list.filter(x => String(x.id) !== String(id)));
+  return true;
+}
+
+export async function seedDefaultMarginPoliciesDb(options = {}) {
+  const overwrite = !!options.overwrite;
+  const includeExceptions = options.includeExceptions !== false;
+  const current = await getMarginPoliciesDb();
+  const existingCats = new Set((current.policies || []).map(p => String(p.categoria || '').toUpperCase()));
+  let addedPolicies = 0;
+  let addedExceptions = 0;
+
+  for (const tpl of DEFAULT_CATEGORY_MARGIN_TEMPLATE) {
+    if (overwrite || !existingCats.has(tpl.categoria)) {
+      await saveMarginPolicyDb(tpl);
+      addedPolicies++;
+    }
+  }
+
+  if (includeExceptions) {
+    const existingExcNames = new Set((current.exceptions || []).map(e => String(e.nombre || '').toUpperCase()));
+    for (const exc of DEFAULT_MARGIN_EXCEPTIONS_TEMPLATE) {
+      if (overwrite || !existingExcNames.has(exc.nombre.toUpperCase())) {
+        if (overwrite) {
+          const match = (current.exceptions || []).find(e => String(e.nombre || '').toUpperCase() === exc.nombre.toUpperCase());
+          await saveMarginExceptionDb(match ? { ...exc, id: match.id } : exc);
+        } else {
+          await saveMarginExceptionDb(exc);
+        }
+        addedExceptions++;
+      }
+    }
+  }
+
+  const updated = await getMarginPoliciesDb();
+  return { ...updated, addedPolicies, addedExceptions };
+}

@@ -26,6 +26,8 @@ import {
   getPagoMovilConfigDb, savePagoMovilConfigDb,
   getCasheaConfigDb, saveCasheaConfigDb,
   unpackBultoToDetal, getCombos, saveCombo, deleteCombo, saveBultoVinculo, getInventoryAbcReport,
+  getMarginPoliciesDb, saveMarginPolicyDb, saveMarginPoliciesBulkDb, deleteMarginPolicyDb,
+  saveMarginExceptionDb, deleteMarginExceptionDb, seedDefaultMarginPoliciesDb,
   getDbResilienceStatus, forceReconnectPostgres, flushPendingTransactions,
   setSimulatedDbOutage, isSimulatedDbOutageActive, getPoolDiagnostics,
   getWalDetails, retryDeadLetterEntries, testDbLatencyAndInfo, getDataDirPath
@@ -1489,6 +1491,74 @@ app.post('/api/inventory/link-bulto', async (req, res) => {
   }
 });
 
+// -------------------------------------------------------------
+// POLÍTICAS Y EXCEPCIONES DE MÁRGENES POR CATEGORÍA (MULTI-COMERCIO)
+// -------------------------------------------------------------
+app.get('/api/inventory/margin-policies', async (req, res) => {
+  try {
+    const data = await getMarginPoliciesDb();
+    res.json({ success: true, ...data });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/inventory/margin-policies', async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (Array.isArray(body.policies)) {
+      const saved = await saveMarginPoliciesBulkDb(body.policies);
+      const full = await getMarginPoliciesDb();
+      return res.json({ success: true, savedCount: saved.length, ...full });
+    }
+    const saved = await saveMarginPolicyDb(body);
+    const full = await getMarginPoliciesDb();
+    res.json({ success: true, policy: saved, ...full });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/inventory/margin-policies/:id', async (req, res) => {
+  try {
+    await deleteMarginPolicyDb(req.params.id);
+    const full = await getMarginPoliciesDb();
+    res.json({ success: true, ...full });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/inventory/margin-exceptions', async (req, res) => {
+  try {
+    const saved = await saveMarginExceptionDb(req.body || {});
+    const full = await getMarginPoliciesDb();
+    res.json({ success: true, exception: saved, ...full });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/inventory/margin-exceptions/:id', async (req, res) => {
+  try {
+    await deleteMarginExceptionDb(req.params.id);
+    const full = await getMarginPoliciesDb();
+    res.json({ success: true, ...full });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/inventory/margin-policies/seed-template', async (req, res) => {
+  try {
+    const { overwrite = false, includeExceptions = true } = req.body || {};
+    const result = await seedDefaultMarginPoliciesDb({ overwrite, includeExceptions });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.get('/api/reports/inventory-abc', async (req, res) => {
   try {
     const days = parseInt(req.query.days || '90', 10);
@@ -1799,7 +1869,126 @@ function fetchHttpsJson(urlStr, timeoutMs = 4000) {
   });
 }
 
+let binanceCache = readJsonFile('binance_cache.json', {
+  binance: '',
+  binanceBuy: '',
+  binanceSell: '',
+  binanceFuente: '',
+  binanceActualizacion: ''
+});
+
+async function fetchBinanceUsdtVesRate() {
+  const fetchP2pSide = async (tradeType) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4500);
+    try {
+      const res = await fetch('https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        },
+        body: JSON.stringify({
+          asset: 'USDT',
+          fiat: 'VES',
+          merchantCheck: true,
+          page: 1,
+          rows: 10,
+          tradeType
+        }),
+        signal: ctrl.signal
+      });
+      clearTimeout(timer);
+      if (!res.ok) return 0;
+      const json = await res.json();
+      const prices = (json?.data || [])
+        .map(item => parseFloat(item?.adv?.price || 0))
+        .filter(n => Number.isFinite(n) && n > 10)
+        .sort((a, b) => a - b);
+      if (prices.length === 0) return 0;
+      // Recortar extremos si hay suficientes anuncios verificados para evitar outliers
+      const trimmed = prices.length >= 5 ? prices.slice(1, -1) : prices;
+      return trimmed.reduce((acc, v) => acc + v, 0) / trimmed.length;
+    } catch (_) {
+      clearTimeout(timer);
+      return 0;
+    }
+  };
+
+  // PROVEEDOR 1: API oficial Binance P2P (Comerciantes verificados USDT/VES)
+  try {
+    const [buyAvg, sellAvg] = await Promise.all([
+      fetchP2pSide('BUY'),
+      fetchP2pSide('SELL')
+    ]);
+    const refVal = buyAvg > 0 && sellAvg > 0
+      ? (buyAvg + sellAvg) / 2
+      : (buyAvg || sellAvg);
+    if (refVal > 10) {
+      binanceCache = {
+        binance: refVal.toFixed(4),
+        binanceBuy: (buyAvg || refVal).toFixed(4),
+        binanceSell: (sellAvg || refVal).toFixed(4),
+        binanceFuente: 'Binance P2P Oficial (USDT/VES)',
+        binanceActualizacion: new Date().toISOString()
+      };
+      writeJsonFile('binance_cache.json', binanceCache);
+      return binanceCache;
+    }
+  } catch (_) {}
+
+  // PROVEEDOR 2 (Respaldo): CriptoYa Binance P2P USDT/VES
+  try {
+    const cy = await fetchHttpsJson('https://criptoya.com/api/binancep2p/usdt/ves/1', 3500);
+    const ask = parseFloat(cy?.ask || cy?.totalAsk || 0);
+    const bid = parseFloat(cy?.bid || cy?.totalBid || 0);
+    const refVal = ask > 0 && bid > 0 ? (ask + bid) / 2 : (ask || bid);
+    if (refVal > 10) {
+      binanceCache = {
+        binance: refVal.toFixed(4),
+        binanceBuy: (ask || refVal).toFixed(4),
+        binanceSell: (bid || refVal).toFixed(4),
+        binanceFuente: 'Binance P2P (CriptoYa Respaldo)',
+        binanceActualizacion: new Date().toISOString()
+      };
+      writeJsonFile('binance_cache.json', binanceCache);
+      return binanceCache;
+    }
+  } catch (_) {}
+
+  // PROVEEDOR 3 (Respaldo): ve.dolarapi.com paralelo
+  try {
+    const da = await fetchHttpsJson('https://ve.dolarapi.com/v1/dolares/paralelo', 3500);
+    const refVal = parseFloat(da?.promedio || da?.precio || 0);
+    if (refVal > 10) {
+      binanceCache = {
+        binance: refVal.toFixed(4),
+        binanceBuy: refVal.toFixed(4),
+        binanceSell: refVal.toFixed(4),
+        binanceFuente: 'Referencia Paralelo (DolarApi Respaldo)',
+        binanceActualizacion: new Date().toISOString()
+      };
+      writeJsonFile('binance_cache.json', binanceCache);
+      return binanceCache;
+    }
+  } catch (_) {}
+
+  return binanceCache;
+}
+
 async function fetchBcvRates() {
+  const binancePromise = fetchBinanceUsdtVesRate().catch(() => binanceCache);
+  const attachBinance = async (bcvObj) => {
+    const bin = await binancePromise;
+    return {
+      ...bcvObj,
+      binance: bin?.binance || binanceCache?.binance || '',
+      binanceBuy: bin?.binanceBuy || binanceCache?.binanceBuy || '',
+      binanceSell: bin?.binanceSell || binanceCache?.binanceSell || '',
+      binanceFuente: bin?.binanceFuente || binanceCache?.binanceFuente || '',
+      binanceActualizacion: bin?.binanceActualizacion || binanceCache?.binanceActualizacion || ''
+    };
+  };
   // PROVEEDOR 1: Scraping directo a la web oficial del BCV (bcv.org.ve) - Fuente primaria oficial y en tiempo real
   try {
     const directData = await new Promise((resolve, reject) => {
@@ -1872,7 +2061,7 @@ async function fetchBcvRates() {
     });
 
     if (directData && directData.success) {
-      bcvCache = directData;
+      bcvCache = await attachBinance(directData);
       writeJsonFile('bcv_cache.json', bcvCache);
       return bcvCache;
     }
@@ -1886,6 +2075,8 @@ async function fetchBcvRates() {
   const cachedUsd = parseFloat(bcvCache?.usd || '0');
   const cachedEur = parseFloat(bcvCache?.eur || '0');
   if (cachedUsd > 10 && cachedEur > 10 && bcvCache?.fuente === 'BCV Oficial Directo') {
+    bcvCache = await attachBinance(bcvCache);
+    writeJsonFile('bcv_cache.json', bcvCache);
     return bcvCache;
   }
 
@@ -1903,14 +2094,14 @@ async function fetchBcvRates() {
         : (usdVal * 1.08);
 
       if (usdVal > 0) {
-        bcvCache = {
+        bcvCache = await attachBinance({
           success: true,
           usd: usdVal.toFixed(4),
           eur: eurVal.toFixed(4),
           fechaValor: usdData.fechaActualizacion ? new Date(usdData.fechaActualizacion).toLocaleString('es-VE') : 'Al día',
           fechaActualizacion: new Date().toISOString(),
           fuente: 'BCV Oficial (DolarApi Respaldo)'
-        };
+        });
         writeJsonFile('bcv_cache.json', bcvCache);
         return bcvCache;
       }
@@ -1926,14 +2117,14 @@ async function fetchBcvRates() {
       const usdVal = parseFloat(pyData.monitors.usd.price || pyData.monitors.usd.precio || 0);
       const eurVal = pyData.monitors.eur ? parseFloat(pyData.monitors.eur.price || 0) : (usdVal * 1.08);
       if (usdVal > 0) {
-        bcvCache = {
+        bcvCache = await attachBinance({
           success: true,
           usd: usdVal.toFixed(4),
           eur: eurVal.toFixed(4),
           fechaValor: pyData.monitors.usd.last_update || 'Al día',
           fechaActualizacion: new Date().toISOString(),
           fuente: 'BCV Oficial (PyDolar Respaldo)'
-        };
+        });
         writeJsonFile('bcv_cache.json', bcvCache);
         return bcvCache;
       }
@@ -1942,7 +2133,7 @@ async function fetchBcvRates() {
     // Retornar caché existente
   }
 
-  return bcvCache;
+  return await attachBinance(bcvCache || {});
 }
 
 // Background query on startup and every 5 minutes

@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Calculator, Percent, DollarSign, Zap, ChevronDown, ChevronUp, AlertCircle, CheckCircle2, Edit2, ShieldAlert, TrendingUp } from 'lucide-react';
+import type { ResolvedMarginSuggestion } from '../utils/marginPolicies';
 
 interface AuxiliarCalculoPreciosProps {
   onApplyPrices: (prices: { cost: string; detail: string; mayor: string; bulto: string }) => void;
@@ -24,6 +25,8 @@ interface AuxiliarCalculoPreciosProps {
   isModalMode?: boolean;
   applyButtonLabel?: string;
   defaultEnabled?: boolean;
+  suggestedMargins?: ResolvedMarginSuggestion | null;
+  useSuggestedMargins?: boolean;
 }
 
 export default function AuxiliarCalculoPrecios({
@@ -43,7 +46,9 @@ export default function AuxiliarCalculoPrecios({
   autoApply,
   isModalMode = false,
   applyButtonLabel,
-  defaultEnabled
+  defaultEnabled,
+  suggestedMargins = null,
+  useSuggestedMargins = false
 }: AuxiliarCalculoPreciosProps) {
   const effectiveAutoApply = autoApply !== undefined ? autoApply : !isModalMode;
   const effectiveStorageKey = storageKey || 'pos_aux_general_draft';
@@ -197,12 +202,27 @@ export default function AuxiliarCalculoPrecios({
         setUnits('1');
         setIsCustomEditing(false);
         setCustomRate(isBcvAvailable ? tasaBCV.toFixed(2) : effectiveRate.toFixed(2));
-        setMarginDetail('30');
-        setMarginMayor('15');
-        setMarginBulto('8');
+        setMarginDetail(suggestedMargins ? String(suggestedMargins.detalle.sug) : '30');
+        setMarginMayor(suggestedMargins ? String(suggestedMargins.mayor.sug) : '15');
+        setMarginBulto(suggestedMargins ? String(suggestedMargins.bulto.sug) : '8');
       }
     } catch (_) { }
   }, [effectiveStorageKey, isModalMode, defaultEnabled, isBcvAvailable, tasaBCV, effectiveRate]);
+
+  // Sync margins automatically when parent enables "Fijar por Margen Sugerido"
+  useEffect(() => {
+    if (useSuggestedMargins && suggestedMargins) {
+      setMarginDetail(String(suggestedMargins.detalle.sug));
+      setMarginMayor(String(suggestedMargins.mayor.sug));
+      setMarginBulto(String(suggestedMargins.bulto.sug));
+    }
+  }, [
+    useSuggestedMargins,
+    suggestedMargins?.sourceLabel,
+    suggestedMargins?.detalle.sug,
+    suggestedMargins?.mayor.sug,
+    suggestedMargins?.bulto.sug
+  ]);
 
   // Initial previous prices for comparison guide (prioritize originalProductPrices from database)
   const prevCost = originalProductPrices?.cost !== undefined ? originalProductPrices.cost : (parseFloat(initialCost) || 0);
@@ -549,6 +569,58 @@ export default function AuxiliarCalculoPrecios({
               <div className="flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-100 p-1.5 rounded border border-amber-300">
                 <ShieldAlert className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                 <span>Nota: Los precios se calibraron automáticamente para garantizar la jerarquía: Costo &lt; Bulto &lt; Mayor &lt; Detalle.</span>
+              </div>
+            )}
+
+            {suggestedMargins && (
+              <div className={`flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[10px] ${
+                suggestedMargins.source === 'exception'
+                  ? 'bg-amber-50 border-amber-300 text-amber-950'
+                  : 'bg-indigo-50 border-indigo-200 text-indigo-950'
+              }`}>
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="font-black uppercase">
+                    {suggestedMargins.source === 'exception' ? '⚡ Excepción:' : '🎯 Sugerido:'} {suggestedMargins.sourceLabel}
+                  </span>
+                  <span className="font-mono font-bold">
+                    Det {suggestedMargins.detalle.min}–{suggestedMargins.detalle.max}% · May {suggestedMargins.mayor.min}–{suggestedMargins.mayor.max}% · Bul {suggestedMargins.bulto.min}–{suggestedMargins.bulto.max}%
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 flex-shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMarginDetail(String(suggestedMargins.detalle.min));
+                      setMarginMayor(String(suggestedMargins.mayor.min));
+                      setMarginBulto(String(suggestedMargins.bulto.min));
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-white hover:bg-slate-100 border border-slate-300 font-bold text-slate-700 cursor-pointer"
+                  >
+                    Mín
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMarginDetail(String(suggestedMargins.detalle.sug));
+                      setMarginMayor(String(suggestedMargins.mayor.sug));
+                      setMarginBulto(String(suggestedMargins.bulto.sug));
+                    }}
+                    className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-black cursor-pointer"
+                  >
+                    Aplicar Sugerido ({suggestedMargins.detalle.sug}%)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMarginDetail(String(suggestedMargins.detalle.max));
+                      setMarginMayor(String(suggestedMargins.mayor.max));
+                      setMarginBulto(String(suggestedMargins.bulto.max));
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-white hover:bg-slate-100 border border-slate-300 font-bold text-slate-700 cursor-pointer"
+                  >
+                    Máx
+                  </button>
+                </div>
               </div>
             )}
 

@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS Productos (
     ganancia_mayor NUMERIC(8, 2) DEFAULT 0.00,
     ganancia_bulto NUMERIC(8, 2) DEFAULT 0.00,
     fijar_margen BOOLEAN DEFAULT FALSE,
+    usar_margen_sugerido BOOLEAN DEFAULT FALSE,
     porcentaje_impuesto NUMERIC(5, 2) DEFAULT 0.00,
     a_granel BOOLEAN DEFAULT FALSE,
     fecha_vencimiento VARCHAR(50),
@@ -289,7 +290,7 @@ CREATE TABLE IF NOT EXISTS Movimientos_Inventario (
 -- ==========================================
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'tipo_precio_ajuste') THEN
-    CREATE TYPE tipo_precio_ajuste AS ENUM ('Costo', 'Detalle', 'Mayor');
+    CREATE TYPE tipo_precio_ajuste AS ENUM ('Costo', 'Detalle', 'Mayor', 'Bulto');
   END IF;
 END $$;
 
@@ -477,6 +478,45 @@ CREATE TABLE IF NOT EXISTS Combos_Recetas (
     producto_hijo_id BIGINT NOT NULL REFERENCES Productos(id) ON DELETE CASCADE,
     cantidad NUMERIC(12, 3) NOT NULL CHECK (cantidad > 0),
     CONSTRAINT uk_combo_padre_hijo UNIQUE (producto_padre_id, producto_hijo_id)
+);
+
+-- ==========================================
+-- 23. POLÍTICAS Y EXCEPCIONES DE MÁRGENES POR CATEGORÍA (MULTI-COMERCIO)
+-- ==========================================
+CREATE TABLE IF NOT EXISTS Politicas_Margen_Categoria (
+    id SERIAL PRIMARY KEY,
+    categoria VARCHAR(120) NOT NULL UNIQUE,
+    detalle_min NUMERIC(8, 2) NOT NULL DEFAULT 20.00,
+    detalle_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 30.00,
+    detalle_max NUMERIC(8, 2) NOT NULL DEFAULT 40.00,
+    mayor_min NUMERIC(8, 2) NOT NULL DEFAULT 12.00,
+    mayor_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 15.00,
+    mayor_max NUMERIC(8, 2) NOT NULL DEFAULT 22.00,
+    bulto_min NUMERIC(8, 2) NOT NULL DEFAULT 6.00,
+    bulto_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 8.00,
+    bulto_max NUMERIC(8, 2) NOT NULL DEFAULT 14.00,
+    criterio_observaciones TEXT DEFAULT '',
+    activo BOOLEAN DEFAULT TRUE,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS Excepciones_Margen (
+    id SERIAL PRIMARY KEY,
+    nombre VARCHAR(120) NOT NULL,
+    palabras_clave TEXT NOT NULL,
+    categorias_aplicables TEXT DEFAULT '',
+    detalle_min NUMERIC(8, 2) NOT NULL DEFAULT 10.00,
+    detalle_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 12.00,
+    detalle_max NUMERIC(8, 2) NOT NULL DEFAULT 15.00,
+    mayor_min NUMERIC(8, 2) NOT NULL DEFAULT 6.00,
+    mayor_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 9.00,
+    mayor_max NUMERIC(8, 2) NOT NULL DEFAULT 12.00,
+    bulto_min NUMERIC(8, 2) NOT NULL DEFAULT 4.00,
+    bulto_sugerido NUMERIC(8, 2) NOT NULL DEFAULT 6.00,
+    bulto_max NUMERIC(8, 2) NOT NULL DEFAULT 8.00,
+    criterio_observaciones TEXT DEFAULT '',
+    activo BOOLEAN DEFAULT TRUE,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_combos_padre ON Combos_Recetas(producto_padre_id);

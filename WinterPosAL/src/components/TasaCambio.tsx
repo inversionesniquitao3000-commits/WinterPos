@@ -3,16 +3,27 @@ import { TasaHistoryItem, User } from '../types';
 import { TrendingUp, Clock, Shuffle, FileDown, Search, Calendar, RefreshCw, Layers, Trash2 } from 'lucide-react';
 import { useDialog } from '../hooks/useDialog';
 
+function BinanceLogo({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
+      <path
+        d="M16 4L10.35 9.65L12.48 11.78L16 8.26L19.52 11.78L21.65 9.65L16 4ZM6.12 13.88L4 16L6.12 18.12L8.25 16L6.12 13.88ZM16 11.75L11.75 16L16 20.25L20.25 16L16 11.75ZM25.88 13.88L23.75 16L25.88 18.12L28 16L25.88 13.88ZM19.52 20.22L16 23.74L12.48 20.22L10.35 22.35L16 28L21.65 22.35L19.52 20.22Z"
+        fill="#F3BA2F"
+      />
+    </svg>
+  );
+}
+
 interface TasaCambioProps {
   tasaDia: number;
   tasaVuelto: number;
   tasaHistory: TasaHistoryItem[];
   currentUser: User;
   isServer?: boolean;
-  autoTasaMode?: 'off' | 'usd' | 'eur';
+  autoTasaMode?: 'off' | 'usd' | 'eur' | 'binance';
   autoTasaInterval?: string;
   autoTasaFixedTime?: string;
-  onSaveAutoTasaConfig?: (partial: { mode?: 'off' | 'usd' | 'eur'; interval?: string; fixedTime?: string }) => Promise<void> | void;
+  onSaveAutoTasaConfig?: (partial: { mode?: 'off' | 'usd' | 'eur' | 'binance'; interval?: string; fixedTime?: string }) => Promise<void> | void;
   getApiUrl?: (path: string) => string;
   onUpdateTasa: (newDia: number, newVuelto: number, userOverrideLabel?: string) => Promise<any> | void;
   onClearHistory?: () => Promise<void>;
@@ -42,10 +53,10 @@ export default function TasaCambio({
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
-  // Auto BCV Mode State ('off' | 'usd' | 'eur') sincronizado con el servidor central
-  const [autoMode, setAutoMode] = useState<'off' | 'usd' | 'eur'>(() => {
-    if (autoTasaMode === 'off' || autoTasaMode === 'usd' || autoTasaMode === 'eur') return autoTasaMode;
-    return (localStorage.getItem('pos_auto_tasa_mode') as 'off' | 'usd' | 'eur') || 'off';
+  // Auto Tasa Mode State ('off' | 'usd' | 'eur' | 'binance') sincronizado con el servidor central
+  const [autoMode, setAutoMode] = useState<'off' | 'usd' | 'eur' | 'binance'>(() => {
+    if (autoTasaMode === 'off' || autoTasaMode === 'usd' || autoTasaMode === 'eur' || autoTasaMode === 'binance') return autoTasaMode;
+    return (localStorage.getItem('pos_auto_tasa_mode') as 'off' | 'usd' | 'eur' | 'binance') || 'off';
   });
 
   // Auto BCV Interval / Fixed Time Settings
@@ -57,7 +68,7 @@ export default function TasaCambio({
   });
 
   useEffect(() => {
-    if (autoTasaMode === 'off' || autoTasaMode === 'usd' || autoTasaMode === 'eur') {
+    if (autoTasaMode === 'off' || autoTasaMode === 'usd' || autoTasaMode === 'eur' || autoTasaMode === 'binance') {
       setAutoMode(autoTasaMode);
     }
   }, [autoTasaMode]);
@@ -80,7 +91,7 @@ export default function TasaCambio({
     )
   );
 
-  const persistAutoConfig = async (partial: { mode?: 'off' | 'usd' | 'eur'; interval?: string; fixedTime?: string }) => {
+  const persistAutoConfig = async (partial: { mode?: 'off' | 'usd' | 'eur' | 'binance'; interval?: string; fixedTime?: string }) => {
     if (onSaveAutoTasaConfig) {
       await onSaveAutoTasaConfig(partial);
     } else {
@@ -105,7 +116,7 @@ export default function TasaCambio({
     setSuccessMsg(`Hora de sincronización diaria fijada a las: ${val}`);
   };
 
-  const handleSelectAutoMode = async (mode: 'off' | 'usd' | 'eur') => {
+  const handleSelectAutoMode = async (mode: 'off' | 'usd' | 'eur' | 'binance') => {
     if (!isServer) {
       showAlert('El modo de sincronización de tasa solo puede cambiarse desde la caja principal (Servidor Central).', 'Control Centralizado de Tasa', 'info');
       return;
@@ -119,8 +130,8 @@ export default function TasaCambio({
       return;
     }
 
-    const targetVal = mode === 'eur' ? eurRateNum : usdRateNum;
-    const modeName = mode === 'eur' ? '€ Euro BCV' : '$ Dólar BCV';
+    const targetVal = mode === 'eur' ? eurRateNum : (mode === 'binance' ? binanceRateNum : usdRateNum);
+    const modeName = mode === 'eur' ? '€ Euro BCV' : (mode === 'binance' ? 'Binance P2P (USDT)' : '$ Dólar BCV');
 
     if (targetVal > 0) {
       const targetStr = targetVal.toFixed(2);
@@ -139,17 +150,25 @@ export default function TasaCambio({
 
       if (!isDuplicate) {
         onUpdateTasa(targetVal, targetVal);
-        showAlert(`Tasa automática (${modeName}) activada y registrada a ${targetStr} Bs (Cobro y Vuelto).`, 'Tasa BCV Aplicada', 'success');
+        showAlert(`Tasa automática (${modeName}) activada y registrada a ${targetStr} Bs (Cobro y Vuelto).`, 'Tasa Aplicada', 'success');
       } else {
-        showAlert(`Tasa automática (${modeName}) activada. La tasa ya se encuentra al día con el BCV (${targetStr} Bs).`, 'Tasa Al Día', 'success');
+        showAlert(`Tasa automática (${modeName}) activada. La tasa ya se encuentra al día (${targetStr} Bs).`, 'Tasa Al Día', 'success');
       }
     } else {
-      showAlert(`Modo Auto (${modeName}) activado. Al estar sin conexión a Internet o sin refrescar la tasa BCV, el sistema continuará operando normalmente con la última tasa registrada en la tabla (${tasaDia > 0 ? tasaDia.toFixed(2) : '—'} Bs) sin interrupciones.`, 'Modo Automático (Resguardo Offline)', 'info');
+      showAlert(`Modo Auto (${modeName}) activado. Al estar sin conexión a Internet o sin refrescar la referencia, el sistema continuará operando normalmente con la última tasa registrada (${tasaDia > 0 ? tasaDia.toFixed(2) : '—'} Bs) sin interrupciones.`, 'Modo Automático (Resguardo Offline)', 'info');
     }
   };
 
-  // BCV State (Solo consulta informativa de Referencia Oficial BCV; nunca sobrescribe tasas en modo Manual)
-  const [bcvRates, setBcvRates] = useState<{ usd: string; eur: string; fechaValor: string }>({ usd: '', eur: '', fechaValor: '' });
+  // BCV + Binance State (Solo consulta informativa de Referencia; nunca sobrescribe tasas en modo Manual)
+  const [bcvRates, setBcvRates] = useState<{
+    usd: string;
+    eur: string;
+    fechaValor: string;
+    binance: string;
+    binanceBuy: string;
+    binanceSell: string;
+    binanceFuente: string;
+  }>({ usd: '', eur: '', fechaValor: '', binance: '', binanceBuy: '', binanceSell: '', binanceFuente: '' });
   const [bcvLoading, setBcvLoading] = useState(false);
   const [bcvError, setBcvError] = useState('');
 
@@ -165,7 +184,11 @@ export default function TasaCambio({
           setBcvRates({
             usd: data.usd || '',
             eur: data.eur || '',
-            fechaValor: data.fechaValor || ''
+            fechaValor: data.fechaValor || '',
+            binance: data.binance || '',
+            binanceBuy: data.binanceBuy || '',
+            binanceSell: data.binanceSell || '',
+            binanceFuente: data.binanceFuente || ''
           });
         } else {
           setBcvError('No se recibió respuesta válida.');
@@ -174,8 +197,8 @@ export default function TasaCambio({
         setBcvError('No se pudo conectar con el servidor.');
       }
     } catch (err) {
-      console.warn('Fallo de red al consultar BCV (sin conexión a internet):', err);
-      setBcvError('Sin conexión a Internet (BCV no disponible)');
+      console.warn('Fallo de red al consultar BCV/Binance (sin conexión a internet):', err);
+      setBcvError('Sin conexión a Internet (Referencias no disponibles)');
     } finally {
       setBcvLoading(false);
     }
@@ -205,12 +228,16 @@ export default function TasaCambio({
 
   const eurRateNum = parseBcvVal(bcvRates.eur);
   const usdRateNum = parseBcvVal(bcvRates.usd);
+  const binanceRateNum = parseBcvVal(bcvRates.binance);
+  const binanceBuyNum = parseBcvVal(bcvRates.binanceBuy);
+  const binanceSellNum = parseBcvVal(bcvRates.binanceSell);
 
   const isEurAvailable = !bcvLoading && !bcvError && eurRateNum > 0;
   const isUsdAvailable = !bcvLoading && !bcvError && usdRateNum > 0;
+  const isBinanceAvailable = !bcvLoading && !bcvError && binanceRateNum > 0;
 
-  const handleApplyRate = (type: 'eur' | 'usd', target: 'dia' | 'vuelto') => {
-    const val = type === 'eur' ? eurRateNum : usdRateNum;
+  const handleApplyRate = (type: 'eur' | 'usd' | 'binance', target: 'dia' | 'vuelto') => {
+    const val = type === 'eur' ? eurRateNum : (type === 'binance' ? binanceRateNum : usdRateNum);
     if (val <= 0) return;
     const valStr = val.toFixed(2);
     if (target === 'dia') {
@@ -530,6 +557,21 @@ export default function TasaCambio({
               <span className="text-sm">💶</span>
               <span>Auto € BCV</span>
             </button>
+
+            {/* AUTO BINANCE BUTTON */}
+            <button
+              type="button"
+              onClick={() => handleSelectAutoMode('binance')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                autoMode === 'binance'
+                  ? 'bg-slate-900 text-white shadow-sm font-extrabold ring-2 ring-amber-400'
+                  : 'text-slate-700 hover:bg-slate-200/60'
+              }`}
+              title="Sincronizar tasa automáticamente con Binance P2P (USDT / VES)"
+            >
+              <BinanceLogo className="w-4 h-4 flex-shrink-0" />
+              <span>Auto Binance</span>
+            </button>
           </div>
         </div>
 
@@ -542,11 +584,11 @@ export default function TasaCambio({
                 <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
               </span>
               <span className="font-extrabold text-slate-800">
-                Sincronización Automática Activa ({autoMode === 'eur' ? '€ Euro BCV' : '$ Dólar BCV'}):
+                Sincronización Automática Activa ({autoMode === 'eur' ? '€ Euro BCV' : (autoMode === 'binance' ? '◆ Binance P2P USDT' : '$ Dólar BCV')}):
               </span>
               <span className="text-slate-500 text-[11px]">
                 {autoInterval === 'fixed'
-                  ? `Se actualiza diariamente a las ${autoFixedTime} (hora oficial del BCV)`
+                  ? `Se actualiza diariamente a las ${autoFixedTime}`
                   : `Se valida cada ${autoInterval} minutos en segundo plano`}
               </span>
             </div>
@@ -679,10 +721,19 @@ export default function TasaCambio({
                     type="button"
                     disabled={!isUsdAvailable}
                     onClick={() => handleApplyRate('usd', 'dia')}
-                    className="bg-sky-50 hover:bg-sky-100 disabled:bg-slate-100 text-sky-800 disabled:text-slate-400 border border-sky-300 disabled:border-slate-200 px-2.5 py-1.5 rounded text-[11px] font-bold font-sans transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed shadow-xs active:scale-95"
+                    className="bg-sky-50 hover:bg-sky-100 disabled:bg-slate-100 text-sky-800 disabled:text-slate-400 border border-sky-300 disabled:border-slate-200 px-2 py-1.5 rounded text-[11px] font-bold font-sans transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed shadow-xs active:scale-95"
                     title={isUsdAvailable ? `Aplicar Tasa Dólar (${usdRateNum.toFixed(2)})` : 'Tasa Dólar BCV no disponible'}
                   >
                     Aplicar $
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isBinanceAvailable}
+                    onClick={() => handleApplyRate('binance', 'dia')}
+                    className="bg-yellow-50 hover:bg-yellow-100 disabled:bg-slate-100 text-yellow-900 disabled:text-slate-400 border border-yellow-400 disabled:border-slate-200 px-2 py-1.5 rounded text-[11px] font-extrabold font-sans transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed shadow-xs active:scale-95"
+                    title={isBinanceAvailable ? `Aplicar Tasa Binance P2P (${binanceRateNum.toFixed(2)})` : 'Tasa Binance no disponible'}
+                  >
+                    Binance
                   </button>
                 </div>
               </div>
@@ -709,7 +760,7 @@ export default function TasaCambio({
                     type="button"
                     disabled={!isEurAvailable}
                     onClick={() => handleApplyRate('eur', 'vuelto')}
-                    className="bg-amber-50 hover:bg-amber-100 disabled:bg-slate-100 text-amber-800 disabled:text-slate-400 border border-amber-300 disabled:border-slate-200 px-2.5 py-1.5 rounded text-[11px] font-bold font-sans transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed shadow-xs active:scale-95"
+                    className="bg-amber-50 hover:bg-amber-100 disabled:bg-slate-100 text-amber-800 disabled:text-slate-400 border border-amber-300 disabled:border-slate-200 px-2 py-1.5 rounded text-[11px] font-bold font-sans transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed shadow-xs active:scale-95"
                     title={isEurAvailable ? `Aplicar Tasa Euro (${eurRateNum.toFixed(2)})` : 'Tasa Euro BCV no disponible'}
                   >
                     Aplicar Euro
@@ -718,10 +769,19 @@ export default function TasaCambio({
                     type="button"
                     disabled={!isUsdAvailable}
                     onClick={() => handleApplyRate('usd', 'vuelto')}
-                    className="bg-sky-50 hover:bg-sky-100 disabled:bg-slate-100 text-sky-800 disabled:text-slate-400 border border-sky-300 disabled:border-slate-200 px-2.5 py-1.5 rounded text-[11px] font-bold font-sans transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed shadow-xs active:scale-95"
+                    className="bg-sky-50 hover:bg-sky-100 disabled:bg-slate-100 text-sky-800 disabled:text-slate-400 border border-sky-300 disabled:border-slate-200 px-2 py-1.5 rounded text-[11px] font-bold font-sans transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed shadow-xs active:scale-95"
                     title={isUsdAvailable ? `Aplicar Tasa Dólar (${usdRateNum.toFixed(2)})` : 'Tasa Dólar BCV no disponible'}
                   >
                     Aplicar $
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isBinanceAvailable}
+                    onClick={() => handleApplyRate('binance', 'vuelto')}
+                    className="bg-yellow-50 hover:bg-yellow-100 disabled:bg-slate-100 text-yellow-900 disabled:text-slate-400 border border-yellow-400 disabled:border-slate-200 px-2 py-1.5 rounded text-[11px] font-extrabold font-sans transition-all whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed shadow-xs active:scale-95"
+                    title={isBinanceAvailable ? `Aplicar Tasa Binance P2P (${binanceRateNum.toFixed(2)})` : 'Tasa Binance no disponible'}
+                  >
+                    Binance
                   </button>
                 </div>
               </div>
@@ -753,7 +813,7 @@ export default function TasaCambio({
               <div className="flex justify-between items-center border-b border-slate-100 pb-2">
                 <h2 className="text-xs font-bold text-slate-500 uppercase tracking-widest flex items-center gap-2 font-sans">
                   <Layers className="w-4 h-4 text-blue-600" />
-                  Referencia Oficial BCV
+                  Referencia Oficial BCV &amp; Binance
                 </h2>
                 <button
                   type="button"
@@ -806,9 +866,31 @@ export default function TasaCambio({
                       </span>
                     </div>
 
+                    {/* BINANCE P2P USDT/VES Rate (Uniforme con EUR y USD) */}
+                    <div className="flex justify-between items-center bg-white/5 rounded-lg px-5 py-2.5 border border-white/5 hover:bg-white/10 transition-all">
+                      <div className="flex flex-col">
+                        <span className="text-xs font-extrabold flex items-center gap-2 text-white">
+                          <BinanceLogo className="w-4 h-4 flex-shrink-0" /> Binance (USDT / P2P)
+                        </span>
+                        {binanceBuyNum > 0 && binanceSellNum > 0 && (
+                          <span className="text-[9.5px] text-slate-400 font-mono pl-6">
+                            Compra: {binanceBuyNum.toFixed(2)} · Venta: {binanceSellNum.toFixed(2)}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[15px] font-black font-mono tracking-wider text-sky-50">
+                        {binanceRateNum > 0 ? binanceRateNum.toFixed(4) : '—'}
+                      </span>
+                    </div>
+
                     {/* Value Date */}
                     <div className="text-center pt-2 text-[10px] text-slate-450 font-semibold border-t border-white/5">
-                      Fecha Valor: <span className="text-slate-300 font-mono font-bold">{bcvRates.fechaValor || 'No disponible'}</span>
+                      Fecha Valor BCV: <span className="text-slate-300 font-mono font-bold">{bcvRates.fechaValor || 'No disponible'}</span>
+                      {bcvRates.binanceFuente && (
+                        <span className="block text-[9.5px] text-slate-400 mt-0.5">
+                          Fuente USDT: {bcvRates.binanceFuente}
+                        </span>
+                      )}
                     </div>
                   </div>
                 )}

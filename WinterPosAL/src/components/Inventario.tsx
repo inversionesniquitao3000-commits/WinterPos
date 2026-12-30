@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useMemo, useCallback, useDeferredValue } f
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { Product, InventoryMovement, PriceAdjustmentHistory, User, CompanyConfig } from '../types';
+import { Product, InventoryMovement, PriceAdjustmentHistory, User, CompanyConfig, CategoryMarginPolicy, MarginExceptionRule } from '../types';
 import { Package, History, PenTool, Plus, Search, Layers, RefreshCw, Minus, Printer, ArrowUpDown, ArrowUp, ArrowDown, Edit, CheckCircle2, Upload, Download, Tag, FileSpreadsheet, MessageCircle, ChevronDown, Calculator, PauseCircle, Play, Trash2, Wand2, Sparkles, ShieldAlert, RotateCcw, FilterX, BarChart3, TrendingUp, Award, DollarSign, X, Image as ImageIcon, Link as LinkIcon, UploadCloud, Check, Loader2, Building2, QrCode, Truck, AlertOctagon, AlertTriangle, Clock, Copy, ClipboardCheck, Eye, Maximize2, ExternalLink, Camera } from 'lucide-react';
 import { useDialog } from '../hooks/useDialog';
 import { getLocalDateStr, getApiBaseUrl, formatImageUrl } from '../utils';
@@ -13,7 +13,9 @@ import BarcodeVisualizer from './BarcodeVisualizer';
 import ReporteAbcInventario from './ReporteAbcInventario';
 import ModalGestionCombos from './ModalGestionCombos';
 import ModalDesempaqueBulto from './ModalDesempaqueBulto';
-import { Gift, PackageCheck, PieChart } from 'lucide-react';
+import { Gift, PackageCheck, PieChart, Percent } from 'lucide-react';
+import MargenesCategoriaTab from './MargenesCategoriaTab';
+import { resolveSuggestedMargin, evaluateMarginHealth, type ResolvedMarginSuggestion } from '../utils/marginPolicies';
 
 interface InventarioProps {
   products: Product[];
@@ -166,7 +168,7 @@ export default function Inventario({
     return Boolean(_currentUser.permisos?.inventario?.ajustes_avanzados) || Boolean(_currentUser.permisos?.inventario?.admin);
   }, [_currentUser]);
 
-  const [activeSubTab, setActiveSubTab] = useState<'catalogo' | 'movimientos' | 'precios' | 'estadisticas' | 'abc'>('catalogo');
+  const [activeSubTab, setActiveSubTab] = useState<'catalogo' | 'movimientos' | 'precios' | 'estadisticas' | 'abc' | 'margenes'>('catalogo');
   const [selectedMovementDetail, setSelectedMovementDetail] = useState<any>(null);
   const [successMsg, setSuccessMsg] = useState('');
 
@@ -1678,7 +1680,17 @@ export default function Inventario({
   // Filter states
   const [selectedCategories, setSelectedCategories] = useState<string[]>(initialFilters.selectedCategories);
   const [showCategoryMenu, setShowCategoryMenu] = useState(false);
+  const [categoryMenuSearch, setCategoryMenuSearch] = useState('');
   const categoryMenuRef = useRef<HTMLDivElement>(null);
+  const categorySearchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (showCategoryMenu) {
+      setTimeout(() => categorySearchInputRef.current?.focus(), 0);
+    } else {
+      setCategoryMenuSearch('');
+    }
+  }, [showCategoryMenu]);
 
   const [filterStock, setFilterStock] = useState<'todos' | 'con_existencia' | 'sin_existencia' | 'menor_igual' | 'mayor_igual'>(initialFilters.filterStock);
   const [customStockValue, setCustomStockValue] = useState<string>(initialFilters.customStockValue);
@@ -3759,6 +3771,26 @@ export default function Inventario({
   const [newGananciaMayor, setNewGananciaMayor] = useState('15');
   const [newGananciaBulto, setNewGananciaBulto] = useState('8');
   const [newFijarMargen, setNewFijarMargen] = useState(false);
+  const [newUsarMargenSugerido, setNewUsarMargenSugerido] = useState(false);
+  const [marginPolicies, setMarginPolicies] = useState<CategoryMarginPolicy[]>([]);
+  const [marginExceptions, setMarginExceptions] = useState<MarginExceptionRule[]>([]);
+
+  const loadMarginPolicies = useCallback(async () => {
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/inventory/margin-policies`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success) {
+          setMarginPolicies(Array.isArray(data.policies) ? data.policies : []);
+          setMarginExceptions(Array.isArray(data.exceptions) ? data.exceptions : []);
+        }
+      }
+    } catch (_) { }
+  }, []);
+
+  useEffect(() => {
+    loadMarginPolicies();
+  }, [loadMarginPolicies]);
 
   // Edit product modal state
   const [editClave, setEditClave] = useState('');
@@ -3805,6 +3837,16 @@ export default function Inventario({
   const [editGananciaMayor, setEditGananciaMayor] = useState('15');
   const [editGananciaBulto, setEditGananciaBulto] = useState('8');
   const [editFijarMargen, setEditFijarMargen] = useState(false);
+  const [editUsarMargenSugerido, setEditUsarMargenSugerido] = useState(false);
+
+  const newMarginSuggestion = useMemo(
+    () => resolveSuggestedMargin(newCat, newDesc, marginPolicies, marginExceptions),
+    [newCat, newDesc, marginPolicies, marginExceptions]
+  );
+  const editMarginSuggestion = useMemo(
+    () => resolveSuggestedMargin(editCat, editDesc, marginPolicies, marginExceptions),
+    [editCat, editDesc, marginPolicies, marginExceptions]
+  );
 
   // Helper calculation functions for margins & prices (incorporating tax/IVA for retail PVP consistency)
   const getTaxMultiplier = (isEdit: boolean) => {
@@ -3821,10 +3863,58 @@ export default function Inventario({
     return (Math.round(base * taxM * 100) / 100).toFixed(2);
   };
 
+  const applySuggestedMarginsToForm = (
+    isEdit: boolean,
+    tier: 'min' | 'sug' | 'max' = 'sug',
+    overrideSuggestion?: ResolvedMarginSuggestion | null
+  ) => {
+    const suggestion = overrideSuggestion !== undefined ? overrideSuggestion : (isEdit ? editMarginSuggestion : newMarginSuggestion);
+    if (!suggestion) return false;
+    const detPct = suggestion.detalle[tier];
+    const mayPct = suggestion.mayor[tier];
+    const bulPct = suggestion.bulto[tier];
+    const costNum = parseFloat(isEdit ? editCost : newCost) || 0;
+    if (isEdit) {
+      setEditGananciaDetalle(String(detPct));
+      setEditGananciaMayor(String(mayPct));
+      setEditGananciaBulto(String(bulPct));
+      if (costNum > 0) {
+        setEditDetail(calcPvpFromCostAndMargin(costNum, detPct, true));
+        setEditMayor(calcPvpFromCostAndMargin(costNum, mayPct, true));
+        setEditBulto(calcPvpFromCostAndMargin(costNum, bulPct, true));
+      }
+    } else {
+      setNewGananciaDetalle(String(detPct));
+      setNewGananciaMayor(String(mayPct));
+      setNewGananciaBulto(String(bulPct));
+      if (costNum > 0) {
+        setNewDetail(calcPvpFromCostAndMargin(costNum, detPct, false));
+        setNewMayor(calcPvpFromCostAndMargin(costNum, mayPct, false));
+        setNewBulto(calcPvpFromCostAndMargin(costNum, bulPct, false));
+      }
+    }
+    return true;
+  };
+
+  // Sincronización automática cuando "Fijar por Margen Sugerido" está activo y cambia la categoría o descripción (excepciones)
+  useEffect(() => {
+    if (showNewProdModal && newUsarMargenSugerido && newMarginSuggestion) {
+      applySuggestedMarginsToForm(false, 'sug', newMarginSuggestion);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showNewProdModal, newUsarMargenSugerido, newMarginSuggestion?.sourceLabel, newMarginSuggestion?.detalle.sug, newMarginSuggestion?.mayor.sug, newMarginSuggestion?.bulto.sug, newTaxActive, newTaxPct]);
+
+  useEffect(() => {
+    if (showEditProdModal && editUsarMargenSugerido && editMarginSuggestion) {
+      applySuggestedMarginsToForm(true, 'sug', editMarginSuggestion);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showEditProdModal, editUsarMargenSugerido, editMarginSuggestion?.sourceLabel, editMarginSuggestion?.detalle.sug, editMarginSuggestion?.mayor.sug, editMarginSuggestion?.bulto.sug, editTaxActive, editTaxPct]);
+
   const handleNewCostChange = (val: string) => {
     setNewCost(val);
     const costNum = parseFloat(val) || 0;
-    if (costNum > 0 && newFijarMargen) {
+    if (costNum > 0 && (newFijarMargen || newUsarMargenSugerido)) {
       const gDet = parseFloat(newGananciaDetalle);
       if (!isNaN(gDet) && gDet >= 0) setNewDetail(calcPvpFromCostAndMargin(costNum, gDet, false));
       const gMay = parseFloat(newGananciaMayor);
@@ -3835,6 +3925,7 @@ export default function Inventario({
   };
 
   const handleNewMarginChange = (type: 'detalle' | 'mayor' | 'bulto', val: string) => {
+    if (newUsarMargenSugerido) setNewUsarMargenSugerido(false);
     const costNum = parseFloat(newCost) || 0;
     const marginNum = parseFloat(val);
     if (type === 'detalle') {
@@ -3856,6 +3947,7 @@ export default function Inventario({
   };
 
   const handleNewPriceChange = (type: 'detalle' | 'mayor' | 'bulto', val: string) => {
+    if (newUsarMargenSugerido) setNewUsarMargenSugerido(false);
     const costNum = parseFloat(newCost) || 0;
     const priceNum = parseFloat(val) || 0;
     const taxM = getTaxMultiplier(false);
@@ -3888,7 +3980,7 @@ export default function Inventario({
   const handleEditCostChange = (val: string) => {
     setEditCost(val);
     const costNum = parseFloat(val) || 0;
-    if (costNum > 0 && editFijarMargen) {
+    if (costNum > 0 && (editFijarMargen || editUsarMargenSugerido)) {
       const gDet = parseFloat(editGananciaDetalle);
       if (!isNaN(gDet) && gDet >= 0) setEditDetail(calcPvpFromCostAndMargin(costNum, gDet, true));
       const gMay = parseFloat(editGananciaMayor);
@@ -3899,6 +3991,7 @@ export default function Inventario({
   };
 
   const handleEditMarginChange = (type: 'detalle' | 'mayor' | 'bulto', val: string) => {
+    if (editUsarMargenSugerido) setEditUsarMargenSugerido(false);
     const costNum = parseFloat(editCost) || 0;
     const marginNum = parseFloat(val);
     if (type === 'detalle') {
@@ -3920,6 +4013,7 @@ export default function Inventario({
   };
 
   const handleEditPriceChange = (type: 'detalle' | 'mayor' | 'bulto', val: string) => {
+    if (editUsarMargenSugerido) setEditUsarMargenSugerido(false);
     const costNum = parseFloat(editCost) || 0;
     const priceNum = parseFloat(val) || 0;
     const taxM = getTaxMultiplier(true);
@@ -4008,6 +4102,7 @@ export default function Inventario({
     setEditGananciaMayor(gMay);
     setEditGananciaBulto(gBul);
     setEditFijarMargen(p.fijar_margen || false);
+    setEditUsarMargenSugerido(!!p.usar_margen_sugerido);
 
     // Si el producto está fijado por margen y tiene costo, asegurar que los precios en los inputs
     // incluyan su margen exacto e IVA correctamente (PVP final venezolano)
@@ -4130,7 +4225,8 @@ export default function Inventario({
       ganancia_detalle: parseFloat(editGananciaDetalle) || 0,
       ganancia_mayor: parseFloat(editGananciaMayor) || 0,
       ganancia_bulto: parseFloat(editGananciaBulto) || 0,
-      fijar_margen: editFijarMargen,
+      fijar_margen: editFijarMargen || editUsarMargenSugerido,
+      usar_margen_sugerido: editUsarMargenSugerido,
       exento_impuesto: !editTaxActive,
       porcentaje_impuesto: editTaxActive ? (parseFloat(editTaxPct) || 0) : 0,
       imagen_url: finalImg,
@@ -4867,7 +4963,8 @@ export default function Inventario({
       ganancia_detalle: parseFloat(newGananciaDetalle) || 0,
       ganancia_mayor: parseFloat(newGananciaMayor) || 0,
       ganancia_bulto: parseFloat(newGananciaBulto) || 0,
-      fijar_margen: newFijarMargen,
+      fijar_margen: newFijarMargen || newUsarMargenSugerido,
+      usar_margen_sugerido: newUsarMargenSugerido,
       exento_impuesto: !newTaxActive,
       porcentaje_impuesto: newTaxActive ? (parseFloat(newTaxPct) || 0) : 0,
       imagen_url: finalImg || '',
@@ -4907,6 +5004,7 @@ export default function Inventario({
     setNewGananciaMayor('15');
     setNewGananciaBulto('8');
     setNewFijarMargen(false);
+    setNewUsarMargenSugerido(false);
     setNewTaxActive(true);
     setNewTaxName('IVA');
     setNewTaxPct('16');
@@ -5604,6 +5702,22 @@ export default function Inventario({
           <PieChart className="w-3.5 h-3.5 text-purple-600" />
           Análisis ABC (Pareto)
         </button>
+        <button
+          onClick={() => setActiveSubTab('margenes')}
+          className={`px-4 py-2 rounded-t-lg font-bold text-xs uppercase font-sans border-t border-x transition-all flex items-center gap-1.5 ${activeSubTab === 'margenes'
+              ? 'bg-white border-slate-200 text-amber-800 shadow-2xs font-extrabold'
+              : 'bg-slate-50 border-transparent text-slate-500 hover:text-slate-700 font-sans'
+            }`}
+          title="Parametrizar tabla de % de ganancia sugerida por categoría (Detalle, Mayor y Bulto)"
+        >
+          <Percent className="w-3.5 h-3.5 text-amber-600" />
+          Márgenes
+          {marginPolicies.length > 0 && (
+            <span className="text-[9.5px] font-mono bg-amber-100 text-amber-800 px-1.5 py-0.2 rounded-full">
+              {marginPolicies.length}
+            </span>
+          )}
+        </button>
       </div>
 
       {/* RENDER ACTIVE PANEL */}
@@ -5756,6 +5870,13 @@ export default function Inventario({
               <button
                 type="button"
                 onClick={() => setShowCategoryMenu(prev => !prev)}
+                onKeyDown={(e) => {
+                  if (!showCategoryMenu && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    e.preventDefault();
+                    setCategoryMenuSearch(e.key);
+                    setShowCategoryMenu(true);
+                  }
+                }}
                 className="bg-white border border-slate-300 rounded-lg py-1 px-2 text-[11px] text-slate-800 font-sans focus:border-winter-inventarioStart focus:outline-none flex items-center justify-between gap-1 text-left shadow-sm min-w-0"
               >
                 <span className="truncate font-bold">
@@ -5768,39 +5889,117 @@ export default function Inventario({
                 <ChevronDown className={`w-3.5 h-3.5 text-slate-400 flex-shrink-0 transition-transform ${showCategoryMenu ? 'rotate-180' : ''}`} />
               </button>
 
-              {showCategoryMenu && (
-                <div className="absolute top-full left-0 mt-1 w-full min-w-[240px] bg-white border border-slate-200 rounded-xl shadow-xl z-50 p-2 text-xs font-sans text-slate-700 max-h-64 overflow-y-auto space-y-1">
-                  <label className="flex items-center gap-2 p-1.5 hover:bg-slate-50 rounded-lg cursor-pointer font-bold border-b border-slate-100 text-slate-900">
-                    <input
-                      type="checkbox"
-                      checked={selectedCategories.length === 0}
-                      onChange={() => setSelectedCategories([])}
-                      className="rounded text-winter-inventarioStart focus:ring-winter-inventarioStart w-3.5 h-3.5 cursor-pointer"
-                    />
-                    <span>TODAS LAS CATEGORÍAS</span>
-                  </label>
-                  {allCategories.map(cat => {
-                    const isChecked = selectedCategories.includes(cat);
-                    return (
-                      <label key={cat} className="flex items-center gap-2 p-1.5 hover:bg-slate-50 rounded-lg cursor-pointer transition-colors">
+              {showCategoryMenu && (() => {
+                const normQuery = categoryMenuSearch
+                  .trim()
+                  .normalize('NFD')
+                  .replace(/[\u0300-\u036f]/g, '')
+                  .toLowerCase();
+                const visibleCategories = normQuery
+                  ? allCategories.filter(cat =>
+                      cat
+                        .normalize('NFD')
+                        .replace(/[\u0300-\u036f]/g, '')
+                        .toLowerCase()
+                        .includes(normQuery)
+                    )
+                  : allCategories;
+                return (
+                  <div className="absolute top-full left-0 mt-1 w-full min-w-[260px] bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden text-xs font-sans text-slate-700 flex flex-col">
+                    {/* Buscador instantáneo de categorías */}
+                    <div className="p-2 bg-slate-50 border-b border-slate-200 flex items-center gap-1.5">
+                      <div className="relative flex-1">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => {
-                            if (isChecked) {
-                              setSelectedCategories(selectedCategories.filter(c => c !== cat));
-                            } else {
-                              setSelectedCategories([...selectedCategories, cat]);
+                          ref={categorySearchInputRef}
+                          type="text"
+                          value={categoryMenuSearch}
+                          onChange={(e) => setCategoryMenuSearch(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setShowCategoryMenu(false);
+                            } else if (e.key === 'Enter' && visibleCategories.length > 0) {
+                              e.preventDefault();
+                              const target = visibleCategories[0];
+                              setSelectedCategories(prev =>
+                                prev.includes(target) ? prev.filter(c => c !== target) : [...prev, target]
+                              );
                             }
                           }}
-                          className="rounded text-winter-inventarioStart focus:ring-winter-inventarioStart w-3.5 h-3.5 cursor-pointer"
+                          placeholder="Escribe para filtrar categoría..."
+                          className="w-full pl-7 pr-6 py-1 text-[11px] bg-white border border-slate-300 rounded-lg focus:border-winter-inventarioStart focus:outline-none text-slate-800 font-medium"
                         />
-                        <span className="truncate font-medium">{cat}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
+                        {categoryMenuSearch && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCategoryMenuSearch('');
+                              categorySearchInputRef.current?.focus();
+                            }}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                            title="Limpiar búsqueda"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Lista filtrable */}
+                    <div className="p-1.5 max-h-60 overflow-y-auto space-y-0.5">
+                      {!normQuery && (
+                        <label className="flex items-center justify-between gap-2 p-1.5 hover:bg-slate-50 rounded-lg cursor-pointer font-bold border-b border-slate-100 text-slate-900">
+                          <span className="flex items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={selectedCategories.length === 0}
+                              onChange={() => setSelectedCategories([])}
+                              className="rounded text-winter-inventarioStart focus:ring-winter-inventarioStart w-3.5 h-3.5 cursor-pointer"
+                            />
+                            <span>TODAS LAS CATEGORÍAS</span>
+                          </span>
+                          {selectedCategories.length > 0 && (
+                            <span className="text-[10px] font-bold text-indigo-600">{selectedCategories.length} act.</span>
+                          )}
+                        </label>
+                      )}
+                      {visibleCategories.length === 0 ? (
+                        <div className="py-4 px-2 text-center text-[11px] text-slate-400">
+                          No hay categorías que coincidan con "{categoryMenuSearch}"
+                        </div>
+                      ) : (
+                        visibleCategories.map(cat => {
+                          const isChecked = selectedCategories.includes(cat);
+                          return (
+                            <label
+                              key={cat}
+                              className={`flex items-center gap-2 p-1.5 rounded-lg cursor-pointer transition-colors ${
+                                isChecked ? 'bg-indigo-50/70 text-indigo-900 font-bold' : 'hover:bg-slate-50 text-slate-700 font-medium'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => {
+                                  if (isChecked) {
+                                    setSelectedCategories(selectedCategories.filter(c => c !== cat));
+                                  } else {
+                                    setSelectedCategories([...selectedCategories, cat]);
+                                  }
+                                }}
+                                className="rounded text-winter-inventarioStart focus:ring-winter-inventarioStart w-3.5 h-3.5 cursor-pointer"
+                              />
+                              <span className="truncate">{cat}</span>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Stock Existence Filter */}
@@ -9114,6 +9313,8 @@ export default function Inventario({
                   <div className="flex-shrink-0">
                     <AuxiliarCalculoPrecios
                       storageKey="pos_aux_draft_new"
+                      suggestedMargins={newMarginSuggestion}
+                      useSuggestedMargins={newUsarMargenSugerido}
                       initialCost={newCost}
                       initialDetail={newDetail}
                       initialMayor={newMayor}
@@ -9163,9 +9364,100 @@ export default function Inventario({
                           />
                           <span className="text-[9.5px]">Fijar por Margen (%)</span>
                         </label>
+                        <label
+                          className={`flex items-center gap-1 cursor-pointer normal-case font-bold rounded-md px-1.5 py-0.5 shadow-2xs transition-all select-none border ${
+                            newUsarMargenSugerido
+                              ? 'bg-indigo-600 text-white border-indigo-700'
+                              : 'bg-amber-50/90 text-amber-900 border-amber-300 hover:bg-amber-100'
+                          }`}
+                          title="Aplica automáticamente los % sugeridos de Detalle, Mayor y Bulto según la Categoría (o Excepción por marca) parametrizada en F2 Inventario → Márgenes"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={newUsarMargenSugerido}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              if (checked && !newMarginSuggestion) {
+                                showToast('ℹ️ No hay política de margen para esta categoría aún. Configúrala en F2 Inventario → Márgenes.');
+                                return;
+                              }
+                              setNewUsarMargenSugerido(checked);
+                              if (checked) {
+                                setNewFijarMargen(true);
+                                applySuggestedMarginsToForm(false, 'sug', newMarginSuggestion);
+                              }
+                            }}
+                            className="rounded border-amber-400 text-indigo-600 focus:ring-indigo-500 w-3 h-3 cursor-pointer"
+                          />
+                          <span className="text-[9.5px]">🎯 Fijar por Margen Sugerido</span>
+                        </label>
                       </div>
                       <span className="text-[9px] text-slate-400 font-normal">Jerarquía: Costo &lt; Bulto &lt; Mayor &lt; Detalle</span>
                     </div>
+
+                    {/* GUÍA INTELIGENTE DE MARGEN SUGERIDO POR CATEGORÍA / EXCEPCIÓN */}
+                    {newMarginSuggestion ? (
+                      <div className={`rounded-lg px-2.5 py-1.5 border text-[10px] space-y-1 ${
+                        newMarginSuggestion.source === 'exception'
+                          ? 'bg-amber-50/90 border-amber-300 text-amber-950'
+                          : 'bg-indigo-50/75 border-indigo-200 text-indigo-950'
+                      }`}>
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={`px-1.5 py-0.5 rounded font-black text-[9.5px] uppercase ${
+                              newMarginSuggestion.source === 'exception' ? 'bg-amber-400 text-slate-950' : 'bg-indigo-600 text-white'
+                            }`}>
+                              {newMarginSuggestion.source === 'exception' ? `⚡ Excepción: ${newMarginSuggestion.sourceLabel}` : `🎯 ${newMarginSuggestion.sourceLabel}`}
+                            </span>
+                            <span className="font-mono font-bold text-[10px]">
+                              Det: <strong>{newMarginSuggestion.detalle.min}–{newMarginSuggestion.detalle.max}%</strong> ({newMarginSuggestion.detalle.sug}%) · May: <strong>{newMarginSuggestion.mayor.min}–{newMarginSuggestion.mayor.max}%</strong> ({newMarginSuggestion.mayor.sug}%) · Bul: <strong>{newMarginSuggestion.bulto.min}–{newMarginSuggestion.bulto.max}%</strong> ({newMarginSuggestion.bulto.sug}%)
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => { setNewUsarMargenSugerido(false); setNewFijarMargen(true); applySuggestedMarginsToForm(false, 'min', newMarginSuggestion); }}
+                              className="px-1.5 py-0.5 bg-white hover:bg-slate-100 border border-slate-300 rounded text-[9.5px] font-bold text-slate-700 cursor-pointer"
+                              title="Aplicar límite mínimo sugerido en Detalle, Mayor y Bulto"
+                            >
+                              Mín
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => { setNewUsarMargenSugerido(true); setNewFijarMargen(true); applySuggestedMarginsToForm(false, 'sug', newMarginSuggestion); }}
+                              className="px-2 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[9.5px] font-black cursor-pointer"
+                              title="Aplicar porcentaje sugerido ideal en Detalle, Mayor y Bulto"
+                            >
+                              Sugerido
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => { setNewUsarMargenSugerido(false); setNewFijarMargen(true); applySuggestedMarginsToForm(false, 'max', newMarginSuggestion); }}
+                              className="px-1.5 py-0.5 bg-white hover:bg-slate-100 border border-slate-300 rounded text-[9.5px] font-bold text-slate-700 cursor-pointer"
+                              title="Aplicar límite máximo sugerido en Detalle, Mayor y Bulto"
+                            >
+                              Máx
+                            </button>
+                          </div>
+                        </div>
+                        {newMarginSuggestion.criterio && (
+                          <div className="text-[10px] opacity-85 italic leading-snug">
+                            ℹ️ {newMarginSuggestion.criterio}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between bg-white/80 border border-dashed border-slate-300 rounded-lg px-2.5 py-1 text-[10px] text-slate-500">
+                        <span>Sin rango de margen sugerido parametrizado para esta categoría.</span>
+                        <button
+                          type="button"
+                          onClick={() => { setShowNewProdModal(false); setActiveSubTab('margenes'); }}
+                          className="text-indigo-600 hover:text-indigo-800 font-bold underline cursor-pointer"
+                        >
+                          Configurar en pestaña Márgenes
+                        </button>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                       {/* Costo */}
@@ -9216,6 +9508,21 @@ export default function Inventario({
                             ? `Base: $${((parseFloat(newDetail) || 0) / (1 + (parseFloat(newTaxPct) || 16) / 100)).toFixed(2)} + IVA`
                             : 'Exento de IVA'}
                         </span>
+                        {newMarginSuggestion && (() => {
+                          const st = evaluateMarginHealth(parseFloat(newGananciaDetalle), newMarginSuggestion.detalle);
+                          if (st === 'none') return null;
+                          return (
+                            <span className={`inline-block text-[9px] font-black px-1.5 py-0.2 rounded-full ${
+                              st === 'low'
+                                ? 'bg-rose-100 text-rose-700 border border-rose-200'
+                                : st === 'ok'
+                                  ? 'bg-emerald-100 text-emerald-700 border border-emerald-200'
+                                  : 'bg-amber-100 text-amber-800 border border-amber-200'
+                            }`}>
+                              {st === 'low' ? `↓ Bajo mín (${newMarginSuggestion.detalle.min}%)` : st === 'ok' ? '✓ En rango ideal' : `↑ Sobre máx (${newMarginSuggestion.detalle.max}%)`}
+                            </span>
+                          );
+                        })()}
                       </div>
 
                       {/* Mayor */}
@@ -9249,6 +9556,21 @@ export default function Inventario({
                             ? `Base: $${((parseFloat(newMayor) || 0) / (1 + (parseFloat(newTaxPct) || 16) / 100)).toFixed(2)} + IVA`
                             : 'Exento de IVA'}
                         </span>
+                        {newMarginSuggestion && (() => {
+                          const st = evaluateMarginHealth(parseFloat(newGananciaMayor), newMarginSuggestion.mayor);
+                          if (st === 'none') return null;
+                          return (
+                            <span className={`inline-block text-[9px] font-black px-1.5 py-0.2 rounded-full ${
+                              st === 'low'
+                                ? 'bg-rose-100 text-rose-700 border border-rose-200'
+                                : st === 'ok'
+                                  ? 'bg-emerald-100 text-emerald-700 border border-emerald-200'
+                                  : 'bg-amber-100 text-amber-800 border border-amber-200'
+                            }`}>
+                              {st === 'low' ? `↓ Bajo mín (${newMarginSuggestion.mayor.min}%)` : st === 'ok' ? '✓ En rango ideal' : `↑ Sobre máx (${newMarginSuggestion.mayor.max}%)`}
+                            </span>
+                          );
+                        })()}
                       </div>
 
                       {/* Bulto */}
@@ -9320,6 +9642,21 @@ export default function Inventario({
                                   : 'Opcional'}
                               </span>
                             )}
+                            {!hasError && newMarginSuggestion && (() => {
+                              const st = evaluateMarginHealth(parseFloat(newGananciaBulto), newMarginSuggestion.bulto);
+                              if (st === 'none') return null;
+                              return (
+                                <span className={`inline-block text-[9px] font-black px-1.5 py-0.2 rounded-full ${
+                                  st === 'low'
+                                    ? 'bg-rose-100 text-rose-700 border border-rose-200'
+                                    : st === 'ok'
+                                      ? 'bg-emerald-100 text-emerald-700 border border-emerald-200'
+                                      : 'bg-amber-100 text-amber-800 border border-amber-200'
+                                }`}>
+                                  {st === 'low' ? `↓ Bajo mín (${newMarginSuggestion.bulto.min}%)` : st === 'ok' ? '✓ En rango ideal' : `↑ Sobre máx (${newMarginSuggestion.bulto.max}%)`}
+                                </span>
+                              );
+                            })()}
                           </div>
                         );
                       })()}
@@ -9968,6 +10305,8 @@ export default function Inventario({
                   <div className="flex-shrink-0">
                     <AuxiliarCalculoPrecios
                       storageKey={selectedProduct ? `pos_aux_draft_prod_${selectedProduct.id}` : 'pos_aux_draft_edit'}
+                      suggestedMargins={editMarginSuggestion}
+                      useSuggestedMargins={editUsarMargenSugerido}
                       initialCost={editCost}
                       initialDetail={editDetail}
                       initialMayor={editMayor}
@@ -10023,9 +10362,100 @@ export default function Inventario({
                           />
                           <span className="text-[9.5px]">Fijar por Margen (%)</span>
                         </label>
+                        <label
+                          className={`flex items-center gap-1 cursor-pointer normal-case font-bold rounded-md px-1.5 py-0.5 shadow-2xs transition-all select-none border ${
+                            editUsarMargenSugerido
+                              ? 'bg-indigo-600 text-white border-indigo-700'
+                              : 'bg-amber-50/90 text-amber-900 border-amber-300 hover:bg-amber-100'
+                          }`}
+                          title="Aplica automáticamente los % sugeridos de Detalle, Mayor y Bulto según la Categoría (o Excepción por marca) parametrizada en F2 Inventario → Márgenes"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={editUsarMargenSugerido}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              if (checked && !editMarginSuggestion) {
+                                showToast('ℹ️ No hay política de margen para esta categoría aún. Configúrala en F2 Inventario → Márgenes.');
+                                return;
+                              }
+                              setEditUsarMargenSugerido(checked);
+                              if (checked) {
+                                setEditFijarMargen(true);
+                                applySuggestedMarginsToForm(true, 'sug', editMarginSuggestion);
+                              }
+                            }}
+                            className="rounded border-amber-400 text-indigo-600 focus:ring-indigo-500 w-3 h-3 cursor-pointer"
+                          />
+                          <span className="text-[9.5px]">🎯 Fijar por Margen Sugerido</span>
+                        </label>
                       </div>
                       <span className="text-[9px] text-slate-400 font-normal">Jerarquía: Costo &lt; Bulto &lt; Mayor &lt; Detalle</span>
                     </div>
+
+                    {/* GUÍA INTELIGENTE DE MARGEN SUGERIDO POR CATEGORÍA / EXCEPCIÓN */}
+                    {editMarginSuggestion ? (
+                      <div className={`rounded-lg px-2.5 py-1.5 border text-[10px] space-y-1 ${
+                        editMarginSuggestion.source === 'exception'
+                          ? 'bg-amber-50/90 border-amber-300 text-amber-950'
+                          : 'bg-indigo-50/75 border-indigo-200 text-indigo-950'
+                      }`}>
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={`px-1.5 py-0.5 rounded font-black text-[9.5px] uppercase ${
+                              editMarginSuggestion.source === 'exception' ? 'bg-amber-400 text-slate-950' : 'bg-indigo-600 text-white'
+                            }`}>
+                              {editMarginSuggestion.source === 'exception' ? `⚡ Excepción: ${editMarginSuggestion.sourceLabel}` : `🎯 ${editMarginSuggestion.sourceLabel}`}
+                            </span>
+                            <span className="font-mono font-bold text-[10px]">
+                              Det: <strong>{editMarginSuggestion.detalle.min}–{editMarginSuggestion.detalle.max}%</strong> ({editMarginSuggestion.detalle.sug}%) · May: <strong>{editMarginSuggestion.mayor.min}–{editMarginSuggestion.mayor.max}%</strong> ({editMarginSuggestion.mayor.sug}%) · Bul: <strong>{editMarginSuggestion.bulto.min}–{editMarginSuggestion.bulto.max}%</strong> ({editMarginSuggestion.bulto.sug}%)
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => { setEditUsarMargenSugerido(false); setEditFijarMargen(true); applySuggestedMarginsToForm(true, 'min', editMarginSuggestion); }}
+                              className="px-1.5 py-0.5 bg-white hover:bg-slate-100 border border-slate-300 rounded text-[9.5px] font-bold text-slate-700 cursor-pointer"
+                              title="Aplicar límite mínimo sugerido en Detalle, Mayor y Bulto"
+                            >
+                              Mín
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => { setEditUsarMargenSugerido(true); setEditFijarMargen(true); applySuggestedMarginsToForm(true, 'sug', editMarginSuggestion); }}
+                              className="px-2 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[9.5px] font-black cursor-pointer"
+                              title="Aplicar porcentaje sugerido ideal en Detalle, Mayor y Bulto"
+                            >
+                              Sugerido
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => { setEditUsarMargenSugerido(false); setEditFijarMargen(true); applySuggestedMarginsToForm(true, 'max', editMarginSuggestion); }}
+                              className="px-1.5 py-0.5 bg-white hover:bg-slate-100 border border-slate-300 rounded text-[9.5px] font-bold text-slate-700 cursor-pointer"
+                              title="Aplicar límite máximo sugerido en Detalle, Mayor y Bulto"
+                            >
+                              Máx
+                            </button>
+                          </div>
+                        </div>
+                        {editMarginSuggestion.criterio && (
+                          <div className="text-[10px] opacity-85 italic leading-snug">
+                            ℹ️ {editMarginSuggestion.criterio}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between bg-white/80 border border-dashed border-slate-300 rounded-lg px-2.5 py-1 text-[10px] text-slate-500">
+                        <span>Sin rango de margen sugerido parametrizado para esta categoría.</span>
+                        <button
+                          type="button"
+                          onClick={() => { setShowEditProdModal(false); setActiveSubTab('margenes'); }}
+                          className="text-indigo-600 hover:text-indigo-800 font-bold underline cursor-pointer"
+                        >
+                          Configurar en pestaña Márgenes
+                        </button>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                       {/* Costo */}
@@ -10076,6 +10506,21 @@ export default function Inventario({
                             ? `Base: $${((parseFloat(editDetail) || 0) / (1 + (parseFloat(editTaxPct) || 16) / 100)).toFixed(2)} + IVA`
                             : 'Exento de IVA'}
                         </span>
+                        {editMarginSuggestion && (() => {
+                          const st = evaluateMarginHealth(parseFloat(editGananciaDetalle), editMarginSuggestion.detalle);
+                          if (st === 'none') return null;
+                          return (
+                            <span className={`inline-block text-[9px] font-black px-1.5 py-0.2 rounded-full ${
+                              st === 'low'
+                                ? 'bg-rose-100 text-rose-700 border border-rose-200'
+                                : st === 'ok'
+                                  ? 'bg-emerald-100 text-emerald-700 border border-emerald-200'
+                                  : 'bg-amber-100 text-amber-800 border border-amber-200'
+                            }`}>
+                              {st === 'low' ? `↓ Bajo mín (${editMarginSuggestion.detalle.min}%)` : st === 'ok' ? '✓ En rango ideal' : `↑ Sobre máx (${editMarginSuggestion.detalle.max}%)`}
+                            </span>
+                          );
+                        })()}
                       </div>
 
                       {/* Mayor */}
@@ -10109,6 +10554,21 @@ export default function Inventario({
                             ? `Base: $${((parseFloat(editMayor) || 0) / (1 + (parseFloat(editTaxPct) || 16) / 100)).toFixed(2)} + IVA`
                             : 'Exento de IVA'}
                         </span>
+                        {editMarginSuggestion && (() => {
+                          const st = evaluateMarginHealth(parseFloat(editGananciaMayor), editMarginSuggestion.mayor);
+                          if (st === 'none') return null;
+                          return (
+                            <span className={`inline-block text-[9px] font-black px-1.5 py-0.2 rounded-full ${
+                              st === 'low'
+                                ? 'bg-rose-100 text-rose-700 border border-rose-200'
+                                : st === 'ok'
+                                  ? 'bg-emerald-100 text-emerald-700 border border-emerald-200'
+                                  : 'bg-amber-100 text-amber-800 border border-amber-200'
+                            }`}>
+                              {st === 'low' ? `↓ Bajo mín (${editMarginSuggestion.mayor.min}%)` : st === 'ok' ? '✓ En rango ideal' : `↑ Sobre máx (${editMarginSuggestion.mayor.max}%)`}
+                            </span>
+                          );
+                        })()}
                       </div>
 
                       {/* Bulto */}
@@ -10180,6 +10640,21 @@ export default function Inventario({
                                   : 'Opcional'}
                               </span>
                             )}
+                            {!hasError && editMarginSuggestion && (() => {
+                              const st = evaluateMarginHealth(parseFloat(editGananciaBulto), editMarginSuggestion.bulto);
+                              if (st === 'none') return null;
+                              return (
+                                <span className={`inline-block text-[9px] font-black px-1.5 py-0.2 rounded-full ${
+                                  st === 'low'
+                                    ? 'bg-rose-100 text-rose-700 border border-rose-200'
+                                    : st === 'ok'
+                                      ? 'bg-emerald-100 text-emerald-700 border border-emerald-200'
+                                      : 'bg-amber-100 text-amber-800 border border-amber-200'
+                                }`}>
+                                  {st === 'low' ? `↓ Bajo mín (${editMarginSuggestion.bulto.min}%)` : st === 'ok' ? '✓ En rango ideal' : `↑ Sobre máx (${editMarginSuggestion.bulto.max}%)`}
+                                </span>
+                              );
+                            })()}
                           </div>
                         );
                       })()}
@@ -14590,13 +15065,44 @@ export default function Inventario({
                     Lista de Carga de Factura ({invoiceProducts.length} ítems)
                   </label>
                   {invoiceProducts.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setInvoiceProducts([])}
-                      className="text-[10px] text-rose-600 hover:text-rose-800 font-bold hover:underline"
-                    >
-                      Vaciar Lista
-                    </button>
+                    <div className="flex items-center gap-2">
+                      {marginPolicies.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            let updatedCount = 0;
+                            setInvoiceProducts(prev => prev.map(it => {
+                              const cost = Number(it.precio_costo_usd || 0);
+                              if (cost <= 0) return it;
+                              const sug = resolveSuggestedMargin(it.product.category || '', it.product.description || '', marginPolicies, marginExceptions);
+                              if (!sug) return it;
+                              const taxPctVal = !it.product.exento_impuesto ? (Number(it.product.porcentaje_impuesto || 16)) : 0;
+                              const taxM = taxPctVal > 0 ? (1 + taxPctVal / 100) : 1;
+                              const detBase = Math.round(cost * (1 + sug.detalle.sug / 100) * 100) / 100;
+                              const mayBase = Math.round(cost * (1 + sug.mayor.sug / 100) * 100) / 100;
+                              updatedCount++;
+                              return {
+                                ...it,
+                                precio_detalle_usd: Math.round(detBase * taxM * 100) / 100,
+                                precio_mayor_usd: Math.round(mayBase * taxM * 100) / 100
+                              };
+                            }));
+                            showToast(updatedCount > 0 ? `🎯 Márgenes sugeridos aplicados a ${updatedCount} ítems de la factura.` : 'ℹ️ Ingresa primero el costo de los ítems para calcular los precios sugeridos.');
+                          }}
+                          className="text-[10px] bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 px-2 py-0.5 rounded-md font-extrabold flex items-center gap-1 cursor-pointer transition-all"
+                          title="Recalcular Detalle y Mayor de todos los ítems de la factura usando los márgenes sugeridos por categoría"
+                        >
+                          🎯 Aplicar Márgenes Sugeridos
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setInvoiceProducts([])}
+                        className="text-[10px] text-rose-600 hover:text-rose-800 font-bold hover:underline"
+                      >
+                        Vaciar Lista
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -14999,6 +15505,12 @@ export default function Inventario({
             <AuxiliarCalculoPrecios
               isModalMode={true}
               applyButtonLabel="Aplicar a la Factura"
+              suggestedMargins={resolveSuggestedMargin(
+                invoiceProducts[invoiceAuxItemIndex].product.category || '',
+                invoiceProducts[invoiceAuxItemIndex].product.description || '',
+                marginPolicies,
+                marginExceptions
+              )}
               storageKey={`pos_aux_draft_invoice_${invoiceProducts[invoiceAuxItemIndex].product.id}`}
               initialCost={String(invoiceProducts[invoiceAuxItemIndex].precio_costo_usd ?? 0)}
               initialDetail={String(invoiceProducts[invoiceAuxItemIndex].precio_detalle_usd ?? 0)}
@@ -16448,6 +16960,25 @@ export default function Inventario({
       {/* PANEL ANALISIS ABC (PARETO 80/20) */}
       {activeSubTab === 'abc' && (
         <ReporteAbcInventario tasaDia={tasaDia || 1} />
+      )}
+
+      {/* PANEL POLÍTICAS DE MÁRGENES POR CATEGORÍA (MULTI-COMERCIO) */}
+      {activeSubTab === 'margenes' && (
+        <MargenesCategoriaTab
+          policies={marginPolicies}
+          exceptions={marginExceptions}
+          catalogCategories={allCategories}
+          products={safeProducts}
+          companyConfig={companyConfig}
+          isAdmin={_currentUser?.rol?.toLowerCase() === 'administrador' || _currentUser?.rol?.toLowerCase() === 'admin'}
+          onPoliciesUpdated={(pols, excs) => {
+            setMarginPolicies(pols);
+            setMarginExceptions(excs);
+          }}
+          onEditProduct={(prod) => {
+            handleOpenEditProduct(prod);
+          }}
+        />
       )}
 
       {/* MODAL GESTION COMBOS / RECETAS */}
