@@ -72,7 +72,7 @@ import {
 import { verifyLicense, activateLicense, registerTerminalActivity } from './license-manager.js';
 import { processFiscalSale, emitReporteX, emitReporteZ, checkFiscalStatus } from './fiscal-service.js';
 import { getDriveConfig, saveDriveConfig, uploadBackupToGoogleDrive } from './gdrive-service.js';
-import { getManagerKPIs, getManagerCajasLive, getManagerInventoryAlerts, getManagerFinancialSummary } from './manager-service.js';
+import { getManagerKPIs, getManagerCajasLive, getManagerCajasResumen, getManagerInventoryAlerts, getManagerFinancialSummary, getManagerClientHistory } from './manager-service.js';
 import { generateProductImage, saveUploadedImageBase64, searchProductImageCandidates, downloadAndSaveProductImage, IMAGES_DIR, getAllCandidateImageDirectories } from './ai-image-service.js';
 import {
   CASHEA_LEVELS,
@@ -4478,7 +4478,8 @@ app.post('/api/ai/generate-bulk-images', async (req, res) => {
 // ==========================================
 app.get('/api/manager/kpis', async (req, res) => {
   try {
-    const kpis = await getManagerKPIs();
+    const { desde, hasta } = req.query;
+    const kpis = await getManagerKPIs(desde || null, hasta || null);
     res.json(kpis);
   } catch (err) {
     console.error('Error en /api/manager/kpis:', err.message);
@@ -4492,6 +4493,17 @@ app.get('/api/manager/cajas-live', async (req, res) => {
     res.json(data);
   } catch (err) {
     console.error('Error en /api/manager/cajas-live:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/manager/cajas-resumen', async (req, res) => {
+  try {
+    const { desde, hasta } = req.query;
+    const data = await getManagerCajasResumen(desde || null, hasta || null);
+    res.json(data);
+  } catch (err) {
+    console.error('Error en /api/manager/cajas-resumen:', err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -4516,10 +4528,26 @@ app.get('/api/manager/financial-summary', async (req, res) => {
   }
 });
 
+app.get('/api/manager/client-history/:clientId', async (req, res) => {
+  try {
+    const { clientId } = req.params;
+    const { cedula_rif } = req.query;
+    const data = await getManagerClientHistory(clientId, cedula_rif || '');
+    res.json(data);
+  } catch (err) {
+    console.error('Error en /api/manager/client-history:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/manager/whatsapp-report-now', async (req, res) => {
   try {
-    const kpis = await getManagerKPIs();
-    const text = `📊 *RESUMEN GERENCIAL AL MOMENTO*\n🏢 *${kpis.company.name}*\n📅 Fecha: ${kpis.today}\n\n💵 *Ventas Totales:* $${kpis.kpis.totalVentasUSD} (${kpis.kpis.totalVentasVES} Bs)\n📈 *Utilidad Estimada:* $${kpis.kpis.utilidadBrutaUSD} (${kpis.kpis.margenPorcentaje}%)\n🎫 *Tickets Emitidos:* ${kpis.kpis.totalTickets} (Promedio: $${kpis.kpis.ticketPromedioUSD})\n🏪 *Cajas Abiertas:* ${kpis.kpis.cajasAbiertasCount}\n💳 *CxC Clientes:* $${kpis.kpis.totalCxC_USD}\n\n_Generado automáticamente desde WinterPos Mobile Executive_`;
+    const { desde, hasta } = req.body || {};
+    const kpis = await getManagerKPIs(desde || null, hasta || null);
+    const periodLabel = kpis.dateRange?.isToday
+      ? kpis.today
+      : `${kpis.dateRange?.desde} al ${kpis.dateRange?.hasta}`;
+    const text = `📊 *RESUMEN GERENCIAL*\n🏢 *${kpis.company.name}*\n📅 Período: ${periodLabel}\n\n💵 *Ventas Totales:* $${kpis.kpis.totalVentasUSD} (${kpis.kpis.totalVentasVES} Bs)\n📈 *Utilidad Estimada:* $${kpis.kpis.utilidadBrutaUSD} (${kpis.kpis.margenPorcentaje}%)\n🎫 *Tickets Emitidos:* ${kpis.kpis.totalTickets} (Promedio: $${kpis.kpis.ticketPromedioUSD})\n🏪 *Cajas Abiertas:* ${kpis.kpis.cajasAbiertasCount} | *Cerradas:* ${kpis.kpis.cajasCerradasPeriodoCount || 0}\n💳 *CxC Clientes:* $${kpis.kpis.totalCxC_USD}\n\n_Generado automáticamente desde WinterPos Mobile Executive_`;
     const sendRes = await sendCierreReport('', text);
     res.json({ success: true, message: 'Reporte gerencial enviado exitosamente a WhatsApp', sendRes });
   } catch (err) {

@@ -118,7 +118,17 @@ const isDateInRange = (itemDateStr?: string | null, desde?: string, hasta?: stri
   return true;
 };
 
-export default function MobileVentas() {
+interface MobileVentasProps {
+  initialDateRange?: { desde: string; hasta: string } | null;
+}
+
+const getTodayYMD = () => {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+};
+
+export default function MobileVentas({ initialDateRange }: MobileVentasProps) {
   const [activeSubTab, setActiveSubTab] = useState<'facturas' | 'cierres'>('facturas');
   const [sales, setSales] = useState<SaleData[]>([]);
   const [cierres, setCierres] = useState<CierreData[]>([]);
@@ -129,10 +139,24 @@ export default function MobileVentas() {
   const [visibleSalesCount, setVisibleSalesCount] = useState<number>(30);
   const [tasaCobro, setTasaCobro] = useState<number>(36.5);
 
-  // Date Range Filter States
-  const [fechaDesde, setFechaDesde] = useState<string>('');
-  const [fechaHasta, setFechaHasta] = useState<string>('');
+  // Date Range Filter States (defaults to Today)
+  const [fechaDesde, setFechaDesde] = useState<string>(() => initialDateRange?.desde || getTodayYMD());
+  const [fechaHasta, setFechaHasta] = useState<string>(() => initialDateRange?.hasta || getTodayYMD());
+  const [activePreset, setActivePreset] = useState<'hoy' | 'ayer' | '7dias' | 'mes' | 'todo' | 'custom'>(() => {
+    const t = getTodayYMD();
+    if (initialDateRange && (initialDateRange.desde !== t || initialDateRange.hasta !== t)) return 'custom';
+    return 'hoy';
+  });
   const [showDateFilter, setShowDateFilter] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (initialDateRange?.desde && initialDateRange?.hasta) {
+      setFechaDesde(initialDateRange.desde);
+      setFechaHasta(initialDateRange.hasta);
+      const t = getTodayYMD();
+      setActivePreset(initialDateRange.desde === t && initialDateRange.hasta === t ? 'hoy' : 'custom');
+    }
+  }, [initialDateRange]);
 
   // Perform Cierre modal states
   const [isCierreModalOpen, setIsCierreModalOpen] = useState(false);
@@ -151,7 +175,7 @@ export default function MobileVentas() {
     } catch (_) {}
     setActiveCajaToClose({
       terminal: 'CAJA_01',
-      cajero: 'Anderson Laguna',
+      cajero: 'Operador',
       fechaApertura: new Date().toISOString(),
       aperturaUsd: 0,
       aperturaVes: 0,
@@ -169,28 +193,34 @@ export default function MobileVentas() {
     const pad = (n: number) => String(n).padStart(2, '0');
     const toYMD = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
+    setActivePreset(preset);
     if (preset === 'hoy') {
       const t = toYMD(now);
       setFechaDesde(t);
       setFechaHasta(t);
+      setShowDateFilter(false);
     } else if (preset === 'ayer') {
       const y = new Date(now);
       y.setDate(y.getDate() - 1);
       const yStr = toYMD(y);
       setFechaDesde(yStr);
       setFechaHasta(yStr);
+      setShowDateFilter(false);
     } else if (preset === '7dias') {
       const past = new Date(now);
       past.setDate(past.getDate() - 6);
       setFechaDesde(toYMD(past));
       setFechaHasta(toYMD(now));
+      setShowDateFilter(false);
     } else if (preset === 'mes') {
       const first = new Date(now.getFullYear(), now.getMonth(), 1);
       setFechaDesde(toYMD(first));
       setFechaHasta(toYMD(now));
+      setShowDateFilter(false);
     } else if (preset === 'todo') {
       setFechaDesde('');
       setFechaHasta('');
+      setShowDateFilter(false);
     }
   };
 
@@ -391,28 +421,71 @@ export default function MobileVentas() {
           ) : null}
         </div>
 
-        {/* Quick Filter Pills & Date Filter Button */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          {activeSubTab === 'facturas' ? (
+        {/* Always-Visible Quick Date Preset Strip */}
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pt-0.5">
+          {[
+            { id: 'hoy', label: 'Hoy' },
+            { id: 'ayer', label: 'Ayer' },
+            { id: '7dias', label: '7 días' },
+            { id: 'mes', label: 'Mes' },
+            { id: 'todo', label: 'Todo' }
+          ].map(p => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => applyDatePreset(p.id as any)}
+              className={`px-2.5 py-1 rounded-xl text-[11px] font-bold whitespace-nowrap transition active:scale-95 ${
+                activePreset === p.id
+                  ? 'bg-emerald-600 text-white shadow'
+                  : 'bg-slate-800/80 text-slate-400 hover:text-white border border-slate-700/60'
+              }`}
+            >
+              {p.label}
+            </button>
+          ))}
+
+          {/* Toggle Custom Date Range Drawer */}
+          <button
+            type="button"
+            onClick={() => setShowDateFilter(!showDateFilter)}
+            className={`ml-auto px-2.5 py-1 rounded-xl text-[11px] font-bold border flex items-center gap-1 whitespace-nowrap transition active:scale-95 ${
+              activePreset === 'custom' || showDateFilter
+                ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300 shadow'
+                : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:text-white'
+            }`}
+          >
+            <Calendar className="w-3 h-3 text-emerald-400" />
+            <span>
+              {activePreset === 'custom' && (fechaDesde || fechaHasta)
+                ? `${fechaDesde ? fechaDesde.substring(5) : '...'} a ${fechaHasta ? fechaHasta.substring(5) : '...'}`
+                : 'Fechas'}
+            </span>
+            <ChevronDown className={`w-3 h-3 transition-transform ${showDateFilter ? 'rotate-180' : ''}`} />
+          </button>
+        </div>
+
+        {/* Document Type Filter Pills */}
+        {activeSubTab === 'facturas' && (
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
               <button
                 type="button"
                 onClick={() => setFilterDocType('ALL')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition ${
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
                   filterDocType === 'ALL'
-                    ? 'bg-emerald-600 text-white shadow'
-                    : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
+                    ? 'bg-slate-700 text-white border border-slate-600'
+                    : 'bg-slate-800/60 text-slate-400 hover:bg-slate-700'
                 }`}
               >
-                Todas
+                Todas ({filteredSales.length})
               </button>
               <button
                 type="button"
                 onClick={() => setFilterDocType('FAC')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition ${
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
                   filterDocType === 'FAC'
-                    ? 'bg-emerald-600 text-white shadow'
-                    : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
+                    ? 'bg-slate-700 text-white border border-slate-600'
+                    : 'bg-slate-800/60 text-slate-400 hover:bg-slate-700'
                 }`}
               >
                 Facturas
@@ -420,94 +493,50 @@ export default function MobileVentas() {
               <button
                 type="button"
                 onClick={() => setFilterDocType('NE')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition ${
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
                   filterDocType === 'NE'
-                    ? 'bg-emerald-600 text-white shadow'
-                    : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
+                    ? 'bg-slate-700 text-white border border-slate-600'
+                    : 'bg-slate-800/60 text-slate-400 hover:bg-slate-700'
                 }`}
               >
                 Notas Entrega
               </button>
             </div>
-          ) : (
-            <span className="text-[11px] text-slate-400 font-medium">
-              Turnos ordenados del más reciente al más antiguo
-            </span>
-          )}
+          </div>
+        )}
 
-          {/* Toggle Date Filter Button */}
-          <button
-            type="button"
-            onClick={() => setShowDateFilter(!showDateFilter)}
-            className={`px-2.5 py-1 rounded-lg text-xs font-bold border flex items-center gap-1.5 transition active:scale-95 ${
-              fechaDesde || fechaHasta
-                ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300 shadow'
-                : showDateFilter
-                  ? 'bg-slate-800 border-slate-600 text-white'
-                  : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-white'
-            }`}
-          >
-            <Calendar className="w-3.5 h-3.5 text-emerald-400" />
-            <span>
-              {fechaDesde || fechaHasta
-                ? `${fechaDesde ? fechaDesde.substring(5) : '...'} a ${fechaHasta ? fechaHasta.substring(5) : '...'}`
-                : 'Fechas'}
-            </span>
-            <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showDateFilter ? 'rotate-180' : ''}`} />
-          </button>
-        </div>
-
-        {/* Expandable Date Range Filter Drawer */}
+        {/* Expandable Custom Date Range Inputs */}
         {showDateFilter && (
-          <div className="p-3 bg-slate-950/90 border border-slate-800 rounded-xl space-y-2.5 animate-fade-in">
+          <div className="p-3 bg-slate-950/90 border border-slate-800 rounded-xl space-y-2 animate-fade-in">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-bold text-slate-300 flex items-center gap-1.5">
                 <Calendar className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Rango de Fechas (Desde / Hasta)</span>
+                <span>Rango de Fechas Personalizado</span>
               </span>
               {(fechaDesde || fechaHasta) && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setFechaDesde('');
-                    setFechaHasta('');
-                  }}
-                  className="text-[10px] text-rose-400 hover:text-rose-300 font-bold flex items-center gap-0.5"
+                  onClick={() => applyDatePreset('hoy')}
+                  className="text-[10px] text-emerald-400 hover:text-emerald-300 font-bold"
                 >
-                  <X className="w-3 h-3" />
-                  <span>Limpiar fechas</span>
+                  Volver a Hoy
                 </button>
               )}
             </div>
 
-            {/* Quick Preset Buttons */}
-            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
-              {[
-                { id: 'hoy', label: 'Hoy' },
-                { id: 'ayer', label: 'Ayer' },
-                { id: '7dias', label: 'Últimos 7 días' },
-                { id: 'mes', label: 'Este Mes' },
-                { id: 'todo', label: 'Todo' }
-              ].map(p => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => applyDatePreset(p.id as any)}
-                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-bold border border-slate-700 whitespace-nowrap active:scale-95"
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-
-            {/* Inputs Desde & Hasta */}
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="text-[10px] font-bold text-slate-400 block mb-1">Desde</label>
                 <input
                   type="date"
                   value={fechaDesde}
-                  onChange={(e) => setFechaDesde(e.target.value)}
+                  max={getTodayYMD()}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setFechaDesde(val);
+                    if (val && fechaHasta && val > fechaHasta) setFechaHasta(val);
+                    setActivePreset('custom');
+                  }}
                   className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white focus:outline-none focus:border-emerald-500 transition"
                 />
               </div>
@@ -517,23 +546,26 @@ export default function MobileVentas() {
                 <input
                   type="date"
                   value={fechaHasta}
-                  onChange={(e) => setFechaHasta(e.target.value)}
+                  max={getTodayYMD()}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setFechaHasta(val);
+                    if (val && fechaDesde && val < fechaDesde) setFechaDesde(val);
+                    setActivePreset('custom');
+                  }}
                   className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white focus:outline-none focus:border-emerald-500 transition"
                 />
               </div>
             </div>
 
-            {/* Range status badge */}
-            {(fechaDesde || fechaHasta) && (
-              <div className="pt-1 flex items-center justify-between text-[10px] text-emerald-400">
-                <span>
-                  ✓ Mostrando {activeSubTab === 'facturas' ? filteredSales.length : filteredCierres.length} registros en el período
-                </span>
-                <span className="font-mono text-slate-400">
-                  {fechaDesde || 'Inicio'} → {fechaHasta || 'Hoy'}
-                </span>
-              </div>
-            )}
+            <div className="pt-1 flex items-center justify-between text-[10px] text-emerald-400">
+              <span>
+                ✓ Mostrando {activeSubTab === 'facturas' ? filteredSales.length : filteredCierres.length} registros
+              </span>
+              <span className="font-mono text-slate-400">
+                {fechaDesde || 'Inicio'} → {fechaHasta || 'Hoy'}
+              </span>
+            </div>
           </div>
         )}
       </div>
@@ -883,21 +915,31 @@ export default function MobileVentas() {
                 <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-3.5 space-y-2">
                   <h4 className="text-xs font-bold text-slate-300">Métodos de Pago Recibidos</h4>
                   <div className="space-y-1.5">
-                    {selectedSale.pagos.map((p, idx) => (
-                      <div key={idx} className="flex items-center justify-between text-xs text-slate-300">
-                        <span className="font-medium text-[11px]">{p.metodo || 'Efectivo'}:</span>
-                        <div className="text-right font-mono">
-                          <span className="font-bold text-emerald-400">
-                            ${(parseFloat(String(p.montoUSD || p.monto || 0))).toFixed(2)}
-                          </span>
-                          {p.reference && (
-                            <span className="text-[9px] text-slate-500 block font-mono">
-                              Ref: {p.reference}
+                    {selectedSale.pagos.map((p: any, idx) => {
+                      const refVal = p.referencia || p.reference || '';
+                      const amtVes = parseFloat(String(p.montoVES || 0)) || 0;
+                      const amtUsd = parseFloat(String(p.montoUSD || p.monto || 0)) || 0;
+                      return (
+                        <div key={idx} className="flex items-center justify-between text-xs text-slate-300">
+                          <span className="font-medium text-[11px]">{p.metodo || 'Efectivo'}:</span>
+                          <div className="text-right font-mono">
+                            <span className="font-bold text-emerald-400 block">
+                              ${amtUsd.toFixed(2)}
                             </span>
-                          )}
+                            {amtVes > 0 && (
+                              <span className="text-[10px] text-slate-400 block">
+                                {amtVes.toLocaleString('es-VE', { minimumFractionDigits: 2 })} Bs
+                              </span>
+                            )}
+                            {refVal && (
+                              <span className="text-[9px] text-slate-500 block font-mono">
+                                Ref: {refVal}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}

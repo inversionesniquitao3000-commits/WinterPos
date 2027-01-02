@@ -1,8 +1,9 @@
-import { useState, useEffect } from 'react';
-import { Briefcase, RefreshCw, Phone, MessageSquare, DollarSign, PlusCircle } from 'lucide-react';
+import { useState, useEffect, useMemo } from 'react';
+import { Briefcase, RefreshCw, Phone, MessageSquare, DollarSign, PlusCircle, Search, X, FileText } from 'lucide-react';
 import { getApiBaseUrl } from '../utils';
 import MobileAbonoModal from './MobileAbonoModal';
 import MobileGastoModal from './MobileGastoModal';
+import MobileClientHistoryModal from './MobileClientHistoryModal';
 
 interface FinancialData {
   totalCxC_USD: number;
@@ -43,13 +44,15 @@ export default function MobileFinanzas({ tasaDia = 1, companyConfig }: MobileFin
   const [data, setData] = useState<FinancialData | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'cxc' | 'cxp' | 'gastos'>('cxc');
+  const [searchClient, setSearchClient] = useState('');
 
   // Modal states
   const [selectedClientForAbono, setSelectedClientForAbono] = useState<any | null>(null);
+  const [selectedClientForHistory, setSelectedClientForHistory] = useState<any | null>(null);
   const [isGastoModalOpen, setIsGastoModalOpen] = useState(false);
 
   const activeTasa = tasaDia > 0 ? tasaDia : 1;
-  const companyName = companyConfig?.nombre || 'WinterPOS';
+  const companyName = companyConfig?.nombre || companyConfig?.nombre_comercio || 'WinterPOS';
 
   const fetchFinances = async () => {
     try {
@@ -68,6 +71,17 @@ export default function MobileFinanzas({ tasaDia = 1, companyConfig }: MobileFin
   useEffect(() => {
     fetchFinances();
   }, []);
+
+  const filteredDebtors = useMemo(() => {
+    const list = data?.topDebtors || [];
+    const term = searchClient.trim().toLowerCase();
+    if (!term) return list;
+    return list.filter(d =>
+      (d.nombre || '').toLowerCase().includes(term) ||
+      (d.cedula_rif || '').toLowerCase().includes(term) ||
+      (d.telefono || '').toLowerCase().includes(term)
+    );
+  }, [data?.topDebtors, searchClient]);
 
   const handleSendWhatsAppCobranza = (debtor: any) => {
     let rawPhone = (debtor.telefono || '').replace(/\D/g, '');
@@ -93,7 +107,7 @@ export default function MobileFinanzas({ tasaDia = 1, companyConfig }: MobileFin
   };
 
   return (
-    <div className="space-y-3 pb-20 pt-2 px-3">
+    <div className="space-y-3 pb-24 pt-2 px-3">
       {/* Header Summary */}
       <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 border border-slate-700/60 rounded-2xl p-4 shadow-lg">
         <div className="flex items-center justify-between mb-3">
@@ -171,25 +185,51 @@ export default function MobileFinanzas({ tasaDia = 1, companyConfig }: MobileFin
           <p className="text-xs font-semibold">Cargando estado financiero...</p>
         </div>
       ) : activeTab === 'cxc' ? (
-        <div className="space-y-2">
+        <div className="space-y-2.5">
+          {/* Search Bar */}
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchClient}
+              onChange={(e) => setSearchClient(e.target.value)}
+              placeholder="Buscar cliente por nombre, cédula o teléfono..."
+              className="w-full pl-9 pr-8 py-2.5 bg-slate-900 border border-slate-800 rounded-xl text-xs text-white placeholder-slate-400 focus:outline-none focus:border-amber-500"
+            />
+            {searchClient && (
+              <button
+                type="button"
+                onClick={() => setSearchClient('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
           <div className="flex items-center justify-between px-1">
             <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
               Clientes con Saldo Pendiente
             </h3>
             <span className="text-[11px] text-amber-400 font-bold">
-              {data?.topDebtors?.length || 0} deudor(es)
+              {filteredDebtors.length} deudor(es)
             </span>
           </div>
 
-          {!data?.topDebtors || data.topDebtors.length === 0 ? (
+          {filteredDebtors.length === 0 ? (
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 text-center text-slate-400 text-xs">
-              🎉 No hay saldos pendientes en cuentas por cobrar.
+              {searchClient
+                ? 'No se encontraron clientes coincidentes.'
+                : '🎉 No hay saldos pendientes en cuentas por cobrar.'}
             </div>
           ) : (
-            data.topDebtors.map((d) => (
+            filteredDebtors.map((d) => (
               <div key={d.id} className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 shadow-md space-y-2.5">
-                <div className="flex items-start justify-between">
-                  <div>
+                <div
+                  onClick={() => setSelectedClientForHistory(d)}
+                  className="flex items-start justify-between cursor-pointer active:opacity-80"
+                >
+                  <div className="min-w-0 pr-2">
                     <div className="flex items-center gap-1.5 mb-1">
                       <span className="text-[10px] font-mono font-bold text-slate-400 bg-slate-800 px-1.5 py-0.5 rounded">
                         {d.cedula_rif}
@@ -207,7 +247,7 @@ export default function MobileFinanzas({ tasaDia = 1, companyConfig }: MobileFin
                     </p>
                   </div>
 
-                  <div className="text-right">
+                  <div className="text-right shrink-0">
                     <span className="text-[10px] font-bold uppercase text-amber-400/80 block">Debe</span>
                     <span className="text-base font-black text-amber-300 font-mono">
                       ${d.saldoPendiente?.toFixed(2)}
@@ -218,23 +258,36 @@ export default function MobileFinanzas({ tasaDia = 1, companyConfig }: MobileFin
                   </div>
                 </div>
 
-                {/* Actions: Abonar & WhatsApp Cobranza */}
-                <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-800/80">
+                {/* Actions: Ver Ítems/Historial + WhatsApp + Abonar */}
+                <div className="space-y-1.5 pt-1.5 border-t border-slate-800/80">
                   <button
-                    onClick={() => handleSendWhatsAppCobranza(d)}
-                    className="py-1.5 px-2.5 rounded-xl bg-emerald-950/60 border border-emerald-500/30 hover:bg-emerald-900/60 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 transition active:scale-95"
+                    type="button"
+                    onClick={() => setSelectedClientForHistory(d)}
+                    className="w-full py-2 px-3 rounded-xl bg-blue-600/15 border border-blue-500/35 hover:bg-blue-600/25 text-blue-300 text-xs font-bold flex items-center justify-center gap-1.5 transition active:scale-95"
                   >
-                    <MessageSquare className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Recordar WhatsApp</span>
+                    <FileText className="w-3.5 h-3.5 text-blue-400" />
+                    <span>Ver Ítems, Facturas y Abonos</span>
                   </button>
 
-                  <button
-                    onClick={() => setSelectedClientForAbono(d)}
-                    className="py-1.5 px-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-black flex items-center justify-center gap-1.5 transition shadow-sm active:scale-95"
-                  >
-                    <DollarSign className="w-3.5 h-3.5" />
-                    <span>Abonar Cuenta</span>
-                  </button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSendWhatsAppCobranza(d)}
+                      className="py-1.5 px-2.5 rounded-xl bg-emerald-950/60 border border-emerald-500/30 hover:bg-emerald-900/60 text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 transition active:scale-95"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>WhatsApp</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setSelectedClientForAbono(d)}
+                      className="py-1.5 px-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-black flex items-center justify-center gap-1.5 transition shadow-sm active:scale-95"
+                    >
+                      <DollarSign className="w-3.5 h-3.5" />
+                      <span>Abonar Cuenta</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             ))
@@ -329,6 +382,16 @@ export default function MobileFinanzas({ tasaDia = 1, companyConfig }: MobileFin
         </div>
       )}
 
+      {/* Modal Historial Completo de Cliente (Ítems, Facturas, Abonos) */}
+      <MobileClientHistoryModal
+        isOpen={Boolean(selectedClientForHistory)}
+        onClose={() => setSelectedClientForHistory(null)}
+        client={selectedClientForHistory}
+        tasaDia={activeTasa}
+        onOpenAbono={(cli) => setSelectedClientForAbono(cli)}
+        onSendWhatsApp={(cli) => handleSendWhatsAppCobranza(cli)}
+      />
+
       {/* Modal Abono a Clientes CxC */}
       <MobileAbonoModal
         isOpen={Boolean(selectedClientForAbono)}
@@ -352,4 +415,5 @@ export default function MobileFinanzas({ tasaDia = 1, companyConfig }: MobileFin
     </div>
   );
 }
+
 
